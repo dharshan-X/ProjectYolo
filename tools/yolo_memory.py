@@ -161,10 +161,18 @@ class TieredMemoryEngine:
                 
                 # Semantic Contradiction Detection (Simple Heuristic for now: Name check)
                 # Example: "My name is X" vs "My name is Y"
-                name_match = re.search(r"(?:my name is|i am)\s+([a-zA-Z\s]+)", event_text.lower())
+                user_portion = re.split(
+                    r"\bassistant:\s*", event_text, maxsplit=1, flags=re.IGNORECASE
+                )[0]
+                name_match = re.search(
+                    r"\bmy\s+name\s+is\s+([a-zA-Z][a-zA-Z0-9_'\-]*(?:\s+[a-zA-Z][a-zA-Z0-9_'\-]*){0,3}?)"
+                    r"(?=\s+(?:and|but|who|with|i)\b|[,.;:!?]|$)",
+                    user_portion,
+                    flags=re.IGNORECASE,
+                )
                 if name_match:
                     # Look for existing name facts in L3
-                    cursor.execute("SELECT rowid FROM L3_semantic_memory WHERE user_id = ? AND (fact LIKE '%my name is%' OR fact LIKE '%i am%')", (uid,))
+                    cursor.execute("SELECT rowid FROM L3_semantic_memory WHERE user_id = ? AND lower(fact) LIKE '%my name is%'", (uid,))
                     existing_conflict = cursor.fetchone()
                     if existing_conflict:
                         # Resolution: favour the newer one (delete the old one)
@@ -278,7 +286,7 @@ class TieredMemoryEngine:
             raw_results = []
             
             if terms:
-                fts_query = " OR ".join(terms)
+                fts_query = " OR ".join(f'"{term}"' for term in terms)
                 like_queries = [f"%{t}%" for t in terms]
                 
                 try:
@@ -287,7 +295,7 @@ class TieredMemoryEngine:
                         WHERE rowid IN (SELECT rowid FROM L3_semantic_memory WHERE user_id = ?)
                           AND L3_semantic_memory MATCH ?
                     """, (uid, fts_query))
-                    raw_results.extend([{"id": f"l3_{row['rowid']}", "memory": row['fact'], "importance": row['importance'] or 5.0, "created_at": row['created_at']} for row in cursor.fetchall()])
+                    raw_results.extend([{"id": f"l3_{row['rowid']}", "memory": row['fact'], "importance": row['importance'] if row['importance'] is not None else 5.0, "created_at": row['created_at']} for row in cursor.fetchall()])
                 except sqlite3.OperationalError:
                     # Log the FTS5 error silently
                     pass
@@ -298,7 +306,7 @@ class TieredMemoryEngine:
                     SELECT id, event, importance, created_at FROM L2_episodic_memory 
                     WHERE user_id = ? AND ({where_clause})
                 """, [uid] + like_queries)
-                raw_results.extend([{"id": f"l2_{row['id']}", "memory": row['event'], "importance": row['importance'] or 5.0, "created_at": row['created_at']} for row in cursor.fetchall()])
+                raw_results.extend([{"id": f"l2_{row['id']}", "memory": row['event'], "importance": row['importance'] if row['importance'] is not None else 5.0, "created_at": row['created_at']} for row in cursor.fetchall()])
                 
                 # Search L4 with LIKE
                 where_clause_l4 = " OR ".join(["pattern LIKE ?"] * len(like_queries))
@@ -306,7 +314,7 @@ class TieredMemoryEngine:
                     SELECT id, pattern, confidence, created_at FROM L4_pattern_memory 
                     WHERE user_id = ? AND ({where_clause_l4})
                 """, [uid] + like_queries)
-                raw_results.extend([{"id": f"l4_{row['id']}", "memory": row['pattern'], "importance": row['confidence'] or 5.0, "created_at": row['created_at']} for row in cursor.fetchall()])
+                raw_results.extend([{"id": f"l4_{row['id']}", "memory": row['pattern'], "importance": row['confidence'] if row['confidence'] is not None else 5.0, "created_at": row['created_at']} for row in cursor.fetchall()])
             
             if not raw_results:
                 return []
@@ -342,22 +350,29 @@ class TieredMemoryEngine:
                         
             return final_list
 
-    def delete(self, memory_id: str):
+    def delete(self, memory_id: str, user_id=None) -> bool:
+        # Internal callers may retain the legacy unscoped API; agent tools must
+        # always provide trusted user_id from the dispatcher.
+        tables = {
+            "l1": ("L1_working_memory", "key"),
+            "l2": ("L2_episodic_memory", "id"),
+            "l3": ("L3_semantic_memory", "rowid"),
+            "l4": ("L4_pattern_memory", "id"),
+        }
+        prefix, _, identifier = memory_id.partition("_")
+        if prefix not in tables or not identifier:
+            return False
+        table, column = tables[prefix]
+        value = identifier if prefix == "l1" else int(identifier)
+        sql = f"DELETE FROM {table} WHERE {column} = ?"
+        params = [value]
+        if user_id is not None:
+            sql += " AND user_id = ?"
+            params.append(int(user_id))
         with self._get_connection() as conn:
-            cursor = conn.cursor()
-            if memory_id.startswith("l3_"):
-                rowid = int(memory_id[3:])
-                cursor.execute("DELETE FROM L3_semantic_memory WHERE rowid = ?", (rowid,))
-            elif memory_id.startswith("l2_"):
-                eid = int(memory_id[3:])
-                cursor.execute("DELETE FROM L2_episodic_memory WHERE id = ?", (eid,))
-            elif memory_id.startswith("l1_"):
-                key = memory_id[3:]
-                cursor.execute("DELETE FROM L1_working_memory WHERE key = ?", (key,))
-            elif memory_id.startswith("l4_"):
-                eid = int(memory_id[3:])
-                cursor.execute("DELETE FROM L4_pattern_memory WHERE id = ?", (eid,))
+            cursor = conn.execute(sql, params)
             conn.commit()
+            return cursor.rowcount > 0
 
     def delete_all(self, user_id: str):
         uid = int(user_id)

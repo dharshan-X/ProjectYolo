@@ -3,14 +3,39 @@
 import os
 import subprocess
 from typing import Any, Dict, List, Optional
-from PIL import Image
 from tools.gui.models import DisplayLayout, Monitor
 from tools.gui.platform.base import PlatformBackend
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None  # type: ignore
 
 try:
     import pyautogui
 except Exception:
     pyautogui = None
+
+_WINDOW_ALIASES = {
+    "console": "kgx",
+    "kgx": "console",
+    "terminal": "gnome-terminal",
+    "files": "nautilus",
+    "nautilus": "files",
+    "web": "epiphany",
+    "epiphany": "web",
+    "document viewer": "evince",
+    "evince": "document viewer",
+    "image viewer": "loupe",
+    "loupe": "image viewer",
+    "text editor": "texteditor",
+    "vscode": "code",
+    "code": "vscode",
+    "blender": "org.blender.blender",
+    "gimp": "org.gimp.gimp",
+    "inkscape": "org.inkscape.inkscape",
+    "krita": "org.kde.krita",
+}
 
 
 def _try_xlib_display() -> Optional[DisplayLayout]:
@@ -95,10 +120,21 @@ class X11Backend(PlatformBackend):
         return _raw_x11_get_active_windows()
 
 
-    def emit_click(self, x: int, y: int, button: str = "left", clicks: int = 1) -> None:
+    def emit_click(self, x: Optional[int] = None, y: Optional[int] = None, button: str = "left", clicks: int = 1) -> None:
         if pyautogui is None:
             raise RuntimeError("pyautogui not available")
-        pyautogui.click(x=x, y=y, button=button, clicks=clicks)
+        if x is not None and y is not None:
+            pyautogui.click(x=x, y=y, button=button, clicks=clicks)
+        else:
+            pyautogui.click(button=button, clicks=clicks)
+
+    def emit_move(self, x: int, y: int, duration: float = 0.0) -> None:
+        if pyautogui is None:
+            raise RuntimeError("pyautogui not available")
+        if duration and duration > 0:
+            pyautogui.moveTo(x, y, duration=duration)
+        else:
+            pyautogui.moveTo(x, y)
 
     def emit_type(self, text: str, interval: float = 0.0) -> None:
         if pyautogui is None:
@@ -120,8 +156,74 @@ class X11Backend(PlatformBackend):
         pyautogui.moveTo(x, y)
         pyautogui.scroll(clicks)
 
-    def emit_drag(self, start_x: int, start_y: int, end_x: int, end_y: int, duration: float = 0.5) -> None:
+    def emit_drag(
+        self,
+        start_x: int,
+        start_y: int,
+        end_x: int,
+        end_y: int,
+        duration: float = 0.5,
+        button: str = "left",
+    ) -> None:
         if pyautogui is None:
             raise RuntimeError("pyautogui not available")
         pyautogui.moveTo(start_x, start_y)
-        pyautogui.dragTo(end_x, end_y, duration=duration)
+        if button and button.lower() != "left" and hasattr(pyautogui, "mouseDown") and hasattr(pyautogui, "mouseUp"):
+            pyautogui.mouseDown(button=button.lower())
+            try:
+                if duration and duration > 0:
+                    pyautogui.moveTo(end_x, end_y, duration=duration)
+                else:
+                    pyautogui.moveTo(end_x, end_y)
+            finally:
+                pyautogui.mouseUp(button=button.lower())
+        else:
+            pyautogui.dragTo(end_x, end_y, duration=duration)
+
+    def focus_window(self, window_query: str) -> bool:
+        query = (window_query or "").strip()
+        if not query:
+            return False
+        q_lower = query.lower()
+        q_variants = {q_lower}
+        if q_lower in _WINDOW_ALIASES:
+            q_variants.add(_WINDOW_ALIASES[q_lower])
+        if "." in q_lower:
+            q_variants.add(q_lower.rsplit(".", 1)[-1])
+
+        windows = sorted(
+            self.get_active_windows(),
+            key=lambda w: (
+                1 if str(w.get("app_name") or w.get("title") or "").lower() in {"yolo-desktop", "yolo_desktop"} else 0,
+                0 if w.get("on_active_workspace", True) else 1,
+            ),
+        )
+        matched_id = None
+        for w in windows:
+            wid = str(w.get("id", ""))
+            title = str(w.get("title", "")).lower()
+            app = str(w.get("app_name", "") or "").lower()
+            app_tail = app.rsplit(".", 1)[-1] if "." in app else app
+            if q_variants & {wid.lower(), title, app, app_tail}:
+                matched_id = wid
+                break
+        if matched_id is None:
+            for w in windows:
+                wid = str(w.get("id", ""))
+                title = str(w.get("title", "")).lower()
+                app = str(w.get("app_name", "") or "").lower()
+                if any(qv in title or (app and qv in app) for qv in q_variants):
+                    matched_id = wid
+                    break
+        try:
+            if matched_id:
+                res = subprocess.run(["wmctrl", "-i", "-a", matched_id], capture_output=True, timeout=2)
+                if res.returncode == 0:
+                    return True
+                res = subprocess.run(["xdotool", "windowactivate", matched_id], capture_output=True, timeout=2)
+                if res.returncode == 0:
+                    return True
+            res = subprocess.run(["wmctrl", "-a", query], capture_output=True, timeout=2)
+            return res.returncode == 0
+        except Exception:
+            return False

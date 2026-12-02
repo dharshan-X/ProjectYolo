@@ -109,11 +109,12 @@ def _default_model(provider: str) -> str:
         "openrouter": "openai/gpt-4o-mini",
         "anthropic": "claude-3-5-sonnet-20241022",
         "compatible": "gpt-4o-mini",
+        "gemini": "gemini/gemini-2.5-flash",
     }
     return defaults.get(provider, "gpt-4o-mini")
 
 
-_SUPPORTED_PROVIDERS = {"anthropic", "auto", "compatible", "openai", "openrouter"}
+_SUPPORTED_PROVIDERS = {"anthropic", "auto", "compatible", "openai", "openrouter", "gemini"}
 _RETRYABLE_STATUS_CODES = {408, 409, 429}
 
 
@@ -195,10 +196,21 @@ def load_llm_config() -> LLMConfig:
             provider = "anthropic"
         elif os.getenv("OPENROUTER_API_KEY"):
             provider = "openrouter"
+        elif os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"):
+            provider = "gemini"
         else:
             provider = "openai"
 
     model = os.getenv("MODEL_NAME")
+
+    if provider == "gemini":
+        selected_model = model or os.getenv("GEMINI_MODEL") or os.getenv("GOOGLE_MODEL") or _default_model("gemini")
+        return LLMConfig(
+            provider="gemini",
+            model=selected_model if selected_model.startswith("gemini/") else f"gemini/{selected_model}",
+            api_key=os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"),
+            base_url=os.getenv("GEMINI_BASE_URL"),
+        )
 
     if provider == "openrouter":
         return LLMConfig(
@@ -258,6 +270,25 @@ class LLMRouter:
                 timeout=60.0,
             )
 
+    def structured_output_enabled(self) -> bool:
+        mode = os.getenv("YOLO_STRUCTURED_OUTPUT", "auto").strip().lower()
+        if mode not in {"auto", "on", "off"}:
+            raise ValueError("YOLO_STRUCTURED_OUTPUT must be auto, on, or off")
+        if mode != "auto":
+            return mode == "on"
+        # Custom endpoints and routed models need an explicit capability opt-in.
+        if self.config.provider != "openai" or self.config.base_url not in {
+            None, "https://api.openai.com/v1", "https://api.openai.com/v1/"
+        }:
+            return False
+        model = self.config.model.lower()
+        return model in {"gpt-4o", "gpt-4o-2024-08-06", "gpt-4o-2024-11-20"} or bool(
+            re.fullmatch(
+                r"(?:gpt-4o-mini|gpt-4\.1(?:-mini|-nano)?|gpt-5(?:\.\d+)?(?:-mini|-nano)?)(?:-\d{4}-\d{2}-\d{2})?",
+                model,
+            )
+        )
+
     async def chat_completions(
         self,
         *,
@@ -266,6 +297,7 @@ class LLMRouter:
         tool_choice: str = "auto",
         stream: bool = False,
         thinking: bool = False,
+        response_format: Optional[dict] = None,
     ) -> Any:
         max_attempts = 1 if stream else 3
 
@@ -277,6 +309,7 @@ class LLMRouter:
                     tool_choice=tool_choice,
                     stream=stream,
                     thinking=thinking,
+                    response_format=response_format,
                 )
             except Exception as error:
                 if _is_retryable_error(error) and attempt < max_attempts - 1:
@@ -297,6 +330,7 @@ class LLMRouter:
         tool_choice: str = "auto",
         stream: bool = False,
         thinking: bool = False,
+        response_format: Optional[dict] = None,
     ) -> Any:
         await _get_rate_limiter().wait()
 
@@ -308,10 +342,12 @@ class LLMRouter:
                 "model": self.config.model,
                 "messages": messages,
             }
+            if response_format is not None:
+                kwargs["response_format"] = response_format
 
             if thinking:
                 model_lower = self.config.model.lower()
-                if "o1" in model_lower or "o3" in model_lower:
+                if any(tag in model_lower for tag in ("o1", "o3", "o4", "gpt-5")):
                     kwargs["reasoning_effort"] = "high"
 
             if tools:
@@ -336,14 +372,14 @@ class LLMRouter:
 
             return await self._openai_client.chat.completions.create(**kwargs)
 
-        if self.config.provider == "anthropic":
+        if self.config.provider in {"anthropic", "gemini"}:
             if litellm_acompletion is None:
                 raise RuntimeError(
-                    "Anthropic provider requires `litellm`. Install dependencies with `pip install -r requirements.txt`."
+                    f"{self.config.provider} provider requires `litellm`. Install dependencies with `pip install -r requirements.txt`."
                 )
             if not self.config.api_key:
                 raise RuntimeError(
-                    "ANTHROPIC_API_KEY is required for provider `anthropic`."
+                    f"{'GEMINI_API_KEY' if self.config.provider == 'gemini' else 'ANTHROPIC_API_KEY'} is required for provider `{self.config.provider}`."
                 )
 
             kwargs = {
@@ -352,7 +388,12 @@ class LLMRouter:
                 "api_key": self.config.api_key,
                 "timeout": 60,
             }
-            if thinking and "claude-3-7" in self.config.model.lower():
+            if response_format is not None:
+                kwargs["response_format"] = response_format
+            if thinking and any(
+                tag in self.config.model.lower()
+                for tag in ("claude-3-7", "claude-sonnet-4", "claude-opus-4", "claude-4")
+            ):
                 kwargs["thinking"] = {"type": "enabled", "budget_tokens": 4096}
                 kwargs["max_tokens"] = 8192
             

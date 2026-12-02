@@ -1965,7 +1965,7 @@
     dom.statusBar.className = `status-bar status-${status}`;
     const labels = {
       connected: 'Connected — session shared with Telegram & CLI',
-      connecting: 'Connecting to Yolo agent...',
+      connecting: 'Connecting to Ciel agent...',
       disconnected: 'Starting engine...',
     };
     dom.statusText.textContent = labels[status] || labels.connecting;

@@ -1,7 +1,17 @@
-from tools.artifact_ops import create_artifact, get_latest_artifact, list_artifacts
-from tools.background_ops import dispatch_parallel_agents, run_background_mission
+from tools.artifact_ops import (
+    create_artifact,
+    get_latest_artifact,
+    list_artifacts,
+    validate_artifact,
+)
+from tools.background_ops import (
+    dispatch_parallel_agents,
+    list_background_tasks,
+    run_background_mission,
+)
 try:
     from tools.browser_ops import (
+        browser_batch,
         browser_click,
         browser_click_at,
         browser_close,
@@ -20,7 +30,7 @@ try:
     _BROWSER_AVAILABLE = True
 except ImportError:
     _BROWSER_AVAILABLE = False
-    browser_click = browser_click_at = browser_close = None
+    browser_batch = browser_click = browser_click_at = browser_close = None
     browser_crawl_step = browser_click_next = browser_extract_text = None
     browser_navigate = browser_extract_links = browser_press_key = None
     browser_screenshot = browser_scroll = browser_scroll_until_end = None
@@ -51,12 +61,17 @@ from tools.file_ops import (
     write_file,
 )
 from tools.identity_ops import read_user_identity, update_user_identity
-from tools.mcp_manager import list_mcp_servers
+from tools.mcp_manager import list_mcp_servers, refresh_mcp_tools, wait_for_mcp_servers
 from tools.mcp_ops import mcp_list_tools, mcp_run_tool
+from tools.worktree_ops import enter_worktree, exit_worktree, list_worktrees
+from tools.todo_ops import todo_write, todo_read
+from tools.interaction_ops import ask_user_question
+from tools.plan_ops import enter_plan_mode, exit_plan_mode
 from tools.memory_ops import memory_add, memory_delete, memory_list, memory_wipe, memory_search
 from tools.media_ops import transcribe_audio
 from tools.mission_ops import create_mission, read_mission, update_mission
 from tools.research_ops import (
+    research_citations,
     research_clear,
     research_get_all_summaries,
     research_enqueue_from_crawl_step,
@@ -64,9 +79,11 @@ from tools.research_ops import (
     research_queue_urls,
     research_store_summary,
 )
+from tools.long_running_ops import long_running_job
 from tools.skill_ops import develop_new_skill, list_skills, read_skill
 from tools.system_ops import (
     adjust_rate_limiting,
+    powershell,
     run_bash,
     terminal_interactive_run,
     terminal_list,
@@ -75,6 +92,26 @@ from tools.system_ops import (
     terminal_start,
     terminal_stop,
 )
+from tools.notebook_ops import edit_file_notebook
+from tools.lsp_ops import lsp
+from tools.terminal_control import (
+    process_manage,
+    terminal_env,
+    terminal_history,
+)
+from tools.code_intel import (
+    analyze_call_graph,
+    dependency_graph,
+    detect_affected_tests,
+    refactor_code,
+    trace_execution,
+)
+from tools.repl_ops import repl
+from tools.tool_search_ops import tool_search
+from tools.notification_ops import push_notification
+from tools.snooze_ops import snooze
+from tools.trigger_ops import remote_trigger
+from tools.teach_ops import request_teach_access, teach_step
 from tools.web_ops import browse_url, web_search
 from tools.git_ops import (
     git_status,
@@ -100,6 +137,7 @@ try:
         gui_scroll_screen,
         gui_read_text_at,
     )
+    from tools.gui.actions import gui_observe, gui_find, gui_action, gui_focus_window
     _GUI_AVAILABLE = True
 except Exception:
     _GUI_AVAILABLE = False
@@ -107,6 +145,7 @@ except Exception:
     gui_screenshot = gui_send_screenshot = gui_get_screen_size = None
     gui_analyze_screen = gui_find_element = gui_click_element = None
     gui_observe_transition = gui_scroll_screen = gui_read_text_at = None
+    gui_observe = gui_find = gui_action = gui_focus_window = None
 codebase_index = codebase_search = None
 from tools.team_ops import (
     report_completion,
@@ -229,6 +268,39 @@ __all__ = [
     "codebase_search",
     "transcribe_audio",
     "generate_image",
+    "enter_worktree",
+    "exit_worktree",
+    "list_worktrees",
+    "todo_write",
+    "todo_read",
+    "ask_user_question",
+    "enter_plan_mode",
+    "exit_plan_mode",
+    "refresh_mcp_tools",
+    "wait_for_mcp_servers",
+    "list_background_tasks",
+    "browser_batch",
+    "powershell",
+    "edit_file_notebook",
+    "lsp",
+    "repl",
+    "tool_search",
+    "push_notification",
+    "snooze",
+    "remote_trigger",
+    "request_teach_access",
+    "teach_step",
+    "terminal_env",
+    "terminal_history",
+    "process_manage",
+    "dependency_graph",
+    "detect_affected_tests",
+    "analyze_call_graph",
+    "trace_execution",
+    "refactor_code",
+    "validate_artifact",
+    "long_running_job",
+    "research_citations",
 ]
 
 # Define all schemas in one place for the agent
@@ -274,6 +346,7 @@ TOOLS_SCHEMAS = [
                 "properties": {
                     "role": {"type": "string", "description": "The persona/role (e.g. 'Database Expert', 'Frontend Dev')"},
                     "objective": {"type": "string", "description": "Clear, detailed instructions for what the worker must accomplish."},
+                    "swarm_id": {"type": "string", "description": "Optional Swarm ID when attaching this worker to an active swarm."},
                     "model": {"type": "string", "description": "Optional model override (e.g. 'openai/gpt-4o' or 'claude-3-5-sonnet-20241022')"}
                 },
                 "required": ["role", "objective"]
@@ -285,7 +358,12 @@ TOOLS_SCHEMAS = [
         "function": {
             "name": "check_workers",
             "description": "Check the status of all spawned workers. Use this to see if they are 'completed', 'running', or 'needs_help'.",
-            "parameters": {"type": "object", "properties": {}}
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "description": "Maximum number of worker records to return (default 50)."}
+                }
+            }
         }
         },
         {
@@ -764,12 +842,15 @@ TOOLS_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "research_store_summary",
-            "description": "Store a site summary to disk.",
+            "description": "Store a site summary to disk with verified citation metadata and conflict detection.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string"},
                     "summary": {"type": "string"},
+                    "title": {"type": "string", "description": "Optional page or article title."},
+                    "published_date": {"type": "string", "description": "Optional verified ISO publication date (YYYY-MM-DD)."},
+                    "author": {"type": "string", "description": "Optional author or publisher name."},
                 },
                 "required": ["url", "summary"],
             },
@@ -795,10 +876,14 @@ TOOLS_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "browser_navigate",
-            "description": "Navigate live browser.",
+            "description": "Navigate live browser with SPA JS hydration support.",
             "parameters": {
                 "type": "object",
-                "properties": {"url": {"type": "string"}},
+                "properties": {
+                    "url": {"type": "string"},
+                    "wait_for_selector": {"type": "string", "description": "Optional CSS selector to wait for after initial page load."},
+                    "wait_for_js": {"type": "boolean", "description": "Wait for SPA/JavaScript hydration before reading DOM (default: true)."},
+                },
                 "required": ["url"],
             },
         },
@@ -964,10 +1049,14 @@ TOOLS_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "web_search",
-            "description": "Search the internet for real-time information. MANDATORY for all factual questions about the present-day world (roles, prices, laws, status). Follow COPYRIGHT rules: paraphrase results, max 15-word quotes, one quote per source.",
+            "description": "Search the internet for real-time information with source-quality ranking, publication-date verification, and stale-result warnings. MANDATORY for all factual questions about the present-day world (roles, prices, laws, status). Follow COPYRIGHT rules: paraphrase results, max 15-word quotes, one quote per source.",
             "parameters": {
                 "type": "object",
-                "properties": {"query": {"type": "string"}},
+                "properties": {
+                    "query": {"type": "string"},
+                    "max_results": {"type": "integer", "description": "Maximum ranked results to return (default: 8)."},
+                    "max_age_days": {"type": "integer", "description": "Optional freshness threshold in days; flags older sources as stale (0 disables)."},
+                },
                 "required": ["query"],
             },
         },
@@ -976,10 +1065,15 @@ TOOLS_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "browse_url",
-            "description": "Fetch and extract text content from a specific URL. Useful for deep research after a search. Follow COPYRIGHT rules: paraphrase results, max 15-word quotes, one quote per source.",
+            "description": "Fetch and extract text content and structured article metadata from a specific URL. Useful for deep research after a search. Follow COPYRIGHT rules: paraphrase results, max 15-word quotes, one quote per source.",
             "parameters": {
                 "type": "object",
-                "properties": {"url": {"type": "string"}},
+                "properties": {
+                    "url": {"type": "string"},
+                    "include_metadata": {"type": "boolean", "description": "Prepend structured article metadata, publication date verification, and quality score (default: true)."},
+                    "max_age_days": {"type": "integer", "description": "Optional freshness threshold in days to flag stale sources (0 disables)."},
+                    "track_citation": {"type": "boolean", "description": "Automatically record the visited page in the research citation ledger (default: true)."},
+                },
                 "required": ["url"],
             },
         },
@@ -1065,7 +1159,13 @@ TOOLS_SCHEMAS = [
             "description": "Record mission progress.",
             "parameters": {
                 "type": "object",
-                "properties": {"step_description": {"type": "string"}},
+                "properties": {
+                    "step_description": {"type": "string"},
+                    "status": {
+                        "type": "string",
+                        "description": "Step status (default 'completed').",
+                    },
+                },
                 "required": ["step_description"],
             },
         },
@@ -1764,8 +1864,688 @@ TOOLS_SCHEMAS = [
                 "required": ["prompt"]
             }
         }
-    }
-]
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "enter_worktree",
+            "description": "Create and enter an isolated git worktree branch for safe feature development, experimentation, or bug fixing without touching the main working tree.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Optional name for the worktree. Generates a random name if omitted."},
+                    "path": {"type": "string", "description": "Optional path to an existing worktree in this repository to enter."}
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "exit_worktree",
+            "description": "Exit the active worktree session and restore the original working directory.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["keep", "remove"], "description": "'keep' preserves the worktree directory and branch. 'remove' deletes them."},
+                    "discard_changes": {"type": "boolean", "description": "Required to force deletion if uncommitted changes exist in the worktree."}
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_worktrees",
+            "description": "List all active git worktrees associated with the current repository.",
+            "parameters": {"type": "object", "properties": {}}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "todo_write",
+            "description": "Create and manage a structured task/todo list for your current session to track multi-step progress.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "todos": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": ["string", "integer"]},
+                                "content": {"type": "string", "description": "Description of the task step"},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}
+                            },
+                            "required": ["content", "status"]
+                        },
+                        "description": "List of task steps. At most one task can be 'in_progress' at any time."
+                    }
+                },
+                "required": ["todos"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "todo_read",
+            "description": "Read the current session's structured task list and view completed/remaining steps.",
+            "parameters": {"type": "object", "properties": {}}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ask_user_question",
+            "description": "Ask the user one or more clarifying or multiple-choice questions to gather requirements or make decisions.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "questions": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "question": {"type": "string", "description": "The question to ask"},
+                                "options": {"type": "array", "items": {"type": "string"}, "description": "Selectable options (mark preferred with '(Recommended)')"},
+                                "multi_select": {"type": "boolean", "description": "Whether multiple options can be selected"}
+                            },
+                            "required": ["question", "options"]
+                        }
+                    }
+                },
+                "required": ["questions"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "enter_plan_mode",
+            "description": "Enter read-only Plan Mode to explore the codebase and formulate an implementation strategy safely before making changes.",
+            "parameters": {"type": "object", "properties": {}}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "exit_plan_mode",
+            "description": "Exit Plan Mode and submit your complete implementation plan for user review.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "plan": {"type": "string", "description": "Comprehensive markdown implementation plan"}
+                },
+                "required": ["plan"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "refresh_mcp_tools",
+            "description": "Re-query connected MCP servers and dynamically update the available tool list without restarting the session.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "server": {"type": "string", "description": "Optional name of a specific MCP server to refresh. Omitting refreshes all."}
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "wait_for_mcp_servers",
+            "description": "Wait for background MCP servers that are still connecting or initializing before continuing.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "servers": {"type": "array", "items": {"type": "string"}, "description": "Optional list of server names to wait for."},
+                    "timeout": {"type": "number", "description": "Maximum seconds to wait (default: 10.0)"}
+                }
+            }
+        }
+    },
+
+        {"type": "function", "function": {
+            "name": "gui_focus_window",
+            "description": "Focus and bring to the foreground a desktop window matching title, app name, or window ID (switching workspace if needed).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "window": {
+                        "type": "string",
+                        "description": "Window title, application class/name, or window ID to focus.",
+                    }
+                },
+                "required": ["window"],
+            },
+        }},
+        {"type": "function", "function": {
+            "name": "gui_observe",
+            "description": "Observe current screen windows (with active focus and workspace info) and accessibility/OCR elements before GUI actions.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "window": {
+                        "type": "string",
+                        "description": "Optional window title, app name, or ID to focus and scope observation to.",
+                    }
+                },
+            },
+        }},
+        {"type": "function", "function": {
+            "name": "gui_find",
+            "description": "Find a uniquely matching element from a fresh screen observation by label, coordinate, or accessibility element_id, optionally scoped to a target window.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "window": {
+                        "type": "string",
+                        "description": "Optional window title, app name, or ID to focus and search within.",
+                    },
+                    "element_id": {
+                        "type": "string",
+                        "description": "Optional direct accessibility or canvas element ID from gui_observe (e.g. 'atspi-12', 'canvas-blender-viewport').",
+                    },
+                },
+                "required": ["query"],
+            },
+        }},
+        {"type": "function", "function": {
+            "name": "gui_action",
+            "description": "Observe, locate an element by query or element_id, send input (including canvas orbit/pan/zoom), then verify the visual and accessibility UI transition. Pass `window` when targeting a specific app window or disambiguating identical labels across windows.",
+            "parameters": {"type": "object", "properties": {
+                "query": {"type": "string", "description": "Observed target label, accessibility/canvas element ID, or key name for press_key."},
+                "action_type": {"type": "string", "enum": ["click", "double_click", "type", "scroll", "press_key", "drag", "orbit", "pan", "zoom"]},
+                "window": {"type": "string", "description": "Optional window title, app name, or ID to focus and scope grounding to."},
+                "element_id": {"type": "string", "description": "Optional direct accessibility or canvas element ID from gui_observe."},
+                "action_args": {"type": "object", "properties": {
+                    "text": {"type": "string"}, "key": {"type": "string"},
+                    "button": {"type": "string", "enum": ["left", "right", "middle"]},
+                    "clicks": {"type": "integer"}, "to_x": {"type": "integer"}, "to_y": {"type": "integer"},
+                    "x": {"type": "integer"}, "y": {"type": "integer"},
+                    "rel_x": {"type": "number"}, "rel_y": {"type": "number"},
+                    "dx": {"type": "integer"}, "dy": {"type": "integer"},
+                    "duration": {"type": "number", "minimum": 0},
+                    "window": {"type": "string"},
+                    "element_id": {"type": "string"},
+                }, "additionalProperties": False},
+            }, "required": ["query", "action_type"]},
+        }},
+    {
+        "type": "function",
+        "function": {
+            "name": "list_background_tasks",
+            "description": "List recent background tasks and their status (running, completed, failed).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "description": "Maximum number of background tasks to return (default: 10)."}
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_file_notebook",
+            "description": "Replace, insert, or delete a cell in a Jupyter notebook (.ipynb file) by 0-indexed cell_number.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "notebook_path": {"type": "string", "description": "Path to the Jupyter notebook (.ipynb) file."},
+                    "cell_number": {"type": "integer", "description": "0-indexed cell number to replace, insert at, or delete."},
+                    "new_source": {"type": "string", "description": "New cell source content (required for replace and insert)."},
+                    "cell_type": {"type": "string", "enum": ["code", "markdown", "raw"], "description": "Cell type (required when edit_mode is insert; optional for replace)."},
+                    "edit_mode": {"type": "string", "enum": ["replace", "insert", "delete"], "description": "Operation mode: replace (default), insert, or delete."}
+                },
+                "required": ["notebook_path", "cell_number"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "lsp",
+            "description": "Perform Language Server Protocol (LSP) code intelligence queries (definitions, references, hover, symbols, implementations, call hierarchy).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "operation": {
+                        "type": "string",
+                        "enum": [
+                            "goToDefinition",
+                            "findReferences",
+                            "hover",
+                            "documentSymbol",
+                            "workspaceSymbol",
+                            "goToImplementation",
+                            "prepareCallHierarchy",
+                            "incomingCalls",
+                            "outgoingCalls",
+                            "diagnostics"
+                        ],
+                        "description": "The LSP operation to perform."
+                    },
+                    "file_path": {"type": "string", "description": "File path to inspect (or workspace path for workspaceSymbol)."},
+                    "line": {"type": "integer", "description": "1-based line number in the file (default: 1)."},
+                    "character": {"type": "integer", "description": "1-based character offset in the line (default: 1)."},
+                    "query": {"type": "string", "description": "Optional symbol name filter for workspaceSymbol or explicit symbol lookup."}
+                },
+                "required": ["operation", "file_path"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_batch",
+            "description": "Execute a sequence of browser actions in a single call, stopping immediately on the first error.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "actions": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                        "description": "Ordered list of browser tool step objects, each with a 'tool' name and its parameters."
+                    }
+                },
+                "required": ["actions"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "repl",
+            "description": "Execute code in a persistent in-process Python REPL (with direct access to registered Ciel tools) or a subprocess JavaScript interpreter.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string", "description": "Source code to execute."},
+                    "language": {"type": "string", "enum": ["python", "javascript"], "description": "Interpreter language (default: python)."},
+                    "reset": {"type": "boolean", "description": "Reset the persistent Python REPL namespace before executing."},
+                    "timeout": {"type": "integer", "description": "Execution timeout in seconds (default: 30)."}
+                },
+                "required": ["code"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "tool_search",
+            "description": "Search available built-in, plugin, and MCP tool schemas by keyword, '+required' terms, or 'select:tool_a,tool_b'.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Keyword query, '+required' filter, or 'select:tool1,tool2'."},
+                    "max_results": {"type": "integer", "description": "Maximum number of matching tools to return (default: 5)."}
+                },
+                "required": ["query"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "push_notification",
+            "description": "Send a single-line desktop/OS push notification and record it in the notification history.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "message": {"type": "string", "description": "Notification message text (normalized to a single line)."},
+                    "title": {"type": "string", "description": "Notification title (default: 'Ciel')."},
+                    "urgency": {"type": "string", "enum": ["low", "normal", "critical"], "description": "Urgency level (default: 'normal')."}
+                },
+                "required": ["message"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "snooze",
+            "description": "Snooze proactive agent work for a bounded duration (60 to 3600 seconds) and schedule a wake-up task.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "delay_seconds": {"type": "integer", "description": "Seconds to snooze (clamped to 60..3600)."},
+                    "reason": {"type": "string", "description": "Short explanation for why the agent is snoozing."},
+                    "prompt": {"type": "string", "description": "Optional wake-up prompt to execute when the snooze expires."}
+                },
+                "required": ["delay_seconds", "reason"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "remote_trigger",
+            "description": "Manage and invoke scheduled/webhook triggers (list, get, create, update, run).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "get", "create", "update", "run"], "description": "Trigger operation to perform."},
+                    "trigger_id": {"type": "string", "description": "Trigger ID (required for get, update, and run)."},
+                    "body": {"type": "object", "description": "Trigger payload for create, update, or run."}
+                },
+                "required": ["action"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "request_teach_access",
+            "description": "Start a guided interactive teaching session for a target application and goal.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "app_name": {"type": "string", "description": "Target application or interface name."},
+                    "goal": {"type": "string", "description": "What the guided session will help the user accomplish."}
+                },
+                "required": ["app_name", "goal"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "teach_step",
+            "description": "Present a single interactive guided step with an optional UI anchor and expected user action.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "instruction": {"type": "string", "description": "Clear instruction for the current step."},
+                    "anchor": {"type": "string", "description": "Optional UI element label or selector to highlight."},
+                    "expected_action": {"type": "string", "description": "Optional action expected from the user before advancing."},
+                    "step_number": {"type": "integer", "description": "Optional 1-based index of the current step."},
+                    "total_steps": {"type": "integer", "description": "Optional total number of steps in the teaching flow."}
+                },
+                "required": ["instruction"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "powershell",
+            "description": "Execute a PowerShell command (pwsh or powershell) with persistent working directory tracking.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "The PowerShell command or script block to execute."},
+                    "timeout": {"type": "integer", "description": "Timeout in seconds (default: 120)."},
+                    "description": {"type": "string", "description": "Optional short description of what the command does."}
+                },
+                "required": ["command"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "terminal_env",
+            "description": "Manage persistent shell working directory, environment variables, and authorized workspace directories (e.g. ~/Music, ~/Downloads) across all terminal commands.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "get", "set", "unset", "set_cwd", "cd", "authorize_dir", "revoke_dir", "reset"],
+                        "description": "Action to perform on persistent terminal state (default: 'list')."
+                    },
+                    "name": {"type": "string", "description": "Environment variable name (for get/set/unset) or directory path (for set_cwd/authorize_dir/revoke_dir)."},
+                    "value": {"type": "string", "description": "Value to assign when action is 'set' or directory path for 'set_cwd'."}
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "terminal_history",
+            "description": "Inspect, search, or replay persistent shell command history with recorded working directory, duration, and exit codes.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "search", "replay", "clear"],
+                        "description": "History action to execute (default: 'list')."
+                    },
+                    "command_id": {"type": "integer", "description": "Command ID to replay when action is 'replay' (0 replays most recent command)."},
+                    "pattern": {"type": "string", "description": "Substring or regex pattern when action is 'search'."},
+                    "limit": {"type": "integer", "description": "Maximum number of history entries to return (default: 20)."}
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "process_manage",
+            "description": "Inspect running OS processes (command line, cwd, parent/child tree, listening ports) and reliably terminate or kill process trees.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "inspect", "terminate", "kill"],
+                        "description": "Process operation to perform (default: 'list')."
+                    },
+                    "pid": {"type": "integer", "description": "Target process ID (required for 'inspect', 'terminate', and 'kill')."},
+                    "name_filter": {"type": "string", "description": "Substring filter on process command line when action is 'list'."},
+                    "signal_name": {"type": "string", "enum": ["TERM", "KILL", "INT", "HUP"], "description": "Signal to send for 'terminate' (default: 'TERM')."},
+                    "include_children": {"type": "boolean", "description": "Whether to recursively terminate descendant child processes (default: true)."},
+                    "wait_seconds": {"type": "number", "description": "Seconds to wait for graceful termination before escalating to SIGKILL (default: 2.0)."}
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "dependency_graph",
+            "description": "Map cross-file dependencies across Python, Blender Python, JavaScript/TypeScript, and Shell files, including reverse dependents, transitive impact, and circular dependencies.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Workspace root directory or file path (default: '.')."},
+                    "target_file": {"type": "string", "description": "Optional specific file to inspect direct imports, reverse dependents, and transitive impact."}
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "detect_affected_tests",
+            "description": "Automatically detect test files and test_* functions affected by modified files or symbols using cross-file dependency and call-graph analysis, optionally running pytest.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "changed_files": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "List of modified file paths (auto-detected from git status if omitted)."
+                    },
+                    "symbol": {"type": "string", "description": "Optional specific function or class symbol name that changed."},
+                    "run_tests": {"type": "boolean", "description": "If true, automatically execute pytest on the detected affected test files."}
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "analyze_call_graph",
+            "description": "Perform multi-hop caller/callee call-graph analysis and AST intra-procedural data-flow analysis (def-use chains, return provenance, unused variables, sensitive sinks).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string", "description": "Source file path to analyze."},
+                    "symbol": {"type": "string", "description": "Optional function, method, or class symbol name to focus on."},
+                    "mode": {
+                        "type": "string",
+                        "enum": ["call_graph", "data_flow", "both"],
+                        "description": "Analysis mode: 'call_graph', 'data_flow', or 'both' (default: 'both')."
+                    },
+                    "depth": {"type": "integer", "description": "Maximum multi-hop traversal depth for callers/callees (default: 3)."}
+                },
+                "required": ["file_path"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "trace_execution",
+            "description": "Run a Python script or function expression under runtime line tracing (`sys.settrace`) and map executed lines, calls, local variable changes, return values, and exceptions back to exact `file:line` source locations.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "Path to the Python file to trace."},
+                    "entry_expr": {"type": "string", "description": "Optional Python expression to evaluate after loading target (e.g. 'compute(5, 10)')."},
+                    "args": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional command-line arguments passed in sys.argv."
+                    },
+                    "max_events": {"type": "integer", "description": "Maximum trace events to capture (default: 200)."}
+                },
+                "required": ["target"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "refactor_code",
+            "description": "Perform safe automated code refactoring ('rename_symbol', 'batch_edit', 'extract_function', 'rollback', 'list_checkpoints') with pre-edit checkpoints, syntax validation, optional test runs, and automatic rollback on failure.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["rename_symbol", "batch_edit", "extract_function", "rollback", "list_checkpoints"],
+                        "description": "Refactoring operation to perform."
+                    },
+                    "file_path": {"type": "string", "description": "Target file or workspace directory path (default: '.')."},
+                    "symbol": {"type": "string", "description": "Existing symbol name to rename (for 'rename_symbol')."},
+                    "new_name": {"type": "string", "description": "New identifier name (for 'rename_symbol' or 'extract_function')."},
+                    "edits": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "file_path": {"type": "string"},
+                                "old_text": {"type": "string"},
+                                "new_text": {"type": "string"}
+                            }
+                        },
+                        "description": "List of atomic `{file_path, old_text, new_text}` replacements for 'batch_edit'."
+                    },
+                    "start_line": {"type": "integer", "description": "1-based start line for 'extract_function'."},
+                    "end_line": {"type": "integer", "description": "1-based end line for 'extract_function'."},
+                    "checkpoint_id": {"type": "string", "description": "Optional checkpoint ID to restore when action is 'rollback'."},
+                    "verify_tests": {"type": "boolean", "description": "If true, run affected pytest tests after refactoring and auto-rollback if any fail."}
+                },
+                "required": ["action"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "validate_artifact",
+            "description": "Validate a generated file across 9 checks: file existence, file-size plausibility, format and MIME type, internal structure, renderability, corruption detection, metadata validation, dependency validation, and reopenability in the target application.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Path to the generated file to validate."},
+                    "expected_type": {"type": "string", "description": "Optional expected file extension or MIME type (e.g. 'png', 'pdf', 'blend', 'obj', 'docx')."},
+                    "min_size_bytes": {"type": "integer", "description": "Optional minimum plausible file size override in bytes."},
+                    "max_size_bytes": {"type": "integer", "description": "Optional maximum allowed file size in bytes (0 uses default 2GB ceiling)."},
+                    "check_render": {"type": "boolean", "description": "Verify raster/page/3D renderability and non-blank visual output (default: true)."},
+                    "check_reopen": {"type": "boolean", "description": "Verify reopenability in the target application or parser (e.g. headless Blender for .blend files, default: true)."},
+                    "check_dependencies": {"type": "boolean", "description": "Verify linked external assets such as .mtl/textures for .obj, .bin/textures for .gltf, and local assets for .html/.svg (default: true)."}
+                },
+                "required": ["path"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "long_running_job",
+            "description": "Manage autonomous long-running execution for Blender renders, Blender builds, downloads, package installs, and test suites with durable state, live progress reporting, checkpointing, automatic retry with failure diagnosis, crash recovery, log summarization, artifact verification, and completion notifications.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["start", "status", "list", "logs", "wait", "retry", "resume", "recover", "checkpoint", "cancel"],
+                        "description": "Operation to perform on long-running jobs (default: 'list')."
+                    },
+                    "job_id": {"type": "string", "description": "Target job ID for status, logs, wait, retry, resume, checkpoint, or cancel."},
+                    "command": {"type": "string", "description": "Shell command to execute when action is 'start'."},
+                    "name": {"type": "string", "description": "Optional human-readable label for the job."},
+                    "kind": {
+                        "type": "string",
+                        "enum": ["auto", "blender_render", "blender_build", "download", "install", "test_suite", "custom"],
+                        "description": "Job domain kind for specialized progress parsing, checkpointing, and failure diagnosis (default: 'auto')."
+                    },
+                    "cwd": {"type": "string", "description": "Optional working directory for the job."},
+                    "expected_artifacts": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional list of expected output file paths to automatically verify via 9-point artifact validation when the job finishes."
+                    },
+                    "max_retries": {"type": "integer", "description": "Maximum automatic diagnostic retries on recoverable failure or crash (default: 2)."},
+                    "checkpoint_data": {"type": "object", "description": "Optional checkpoint state dictionary to persist or initialize."},
+                    "timeout_seconds": {"type": "number", "description": "Maximum seconds to wait when action is 'wait' (default: 30.0)."},
+                    "notify": {"type": "boolean", "description": "Emit a completion notification when the job finishes (default: true)."}
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "research_citations",
+            "description": "Inspect the persistent citation ledger, format a verified bibliography with publication dates and source-quality tiers, or verify a claim against non-stale tracked sources.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "bibliography", "get", "verify_claim"],
+                        "description": "Citation ledger operation (default: 'list')."
+                    },
+                    "url": {"type": "string", "description": "Target source URL when action is 'get'."},
+                    "claim": {"type": "string", "description": "Factual statement or claim to verify against tracked sources when action is 'verify_claim'."}
+                }
+            }
+        }
+    },
+    ]
+
+# The V1 perception helpers remain callable for existing integrations, while the
+# model uses the transactional observe/find/action interface.
+_RETIRED_GUI_TOOL_NAMES = {
+    "gui_analyze_screen", "gui_find_element", "gui_click_element",
+    "gui_observe_transition", "gui_scroll_screen", "gui_read_text_at",
+    "gui_mouse_scroll", "gui_mouse_drag",
+}
+TOOLS_SCHEMAS = [s for s in TOOLS_SCHEMAS if s["function"]["name"] not in _RETIRED_GUI_TOOL_NAMES]
+__all__.extend(["gui_observe", "gui_find", "gui_action", "gui_focus_window"])
 
 # Append any dynamically loaded plugin schemas
 if PLUGIN_SCHEMAS:
@@ -1774,6 +2554,7 @@ if PLUGIN_SCHEMAS:
 # Strip browser tool schemas if camoufox is not installed
 if not _BROWSER_AVAILABLE:
     _BROWSER_TOOL_NAMES = {
+        "browser_batch",
         "browser_navigate", "browser_click", "browser_click_at", "browser_close",
         "browser_crawl_step", "browser_click_next", "browser_extract_text",
         "browser_extract_links", "browser_press_key", "browser_screenshot",
@@ -1787,6 +2568,7 @@ if not _GUI_AVAILABLE:
     _GUI_TOOL_NAMES = {
         "gui_mouse_move", "gui_mouse_click", "gui_type_text", "gui_press_key",
         "gui_screenshot", "gui_send_screenshot", "gui_get_screen_size",
+        "gui_observe", "gui_find", "gui_action", "gui_focus_window",
         "gui_analyze_screen", "gui_find_element", "gui_click_element",
         "gui_observe_transition", "gui_scroll_screen", "gui_read_text_at",
     }
@@ -1814,7 +2596,7 @@ def validate_tool_schema_alignment() -> dict:
         | {"compact_conversation"}
         | lazy_tool_names
     )
-    handler_names -= _BROWSER_TOOL_NAMES | _GUI_TOOL_NAMES
+    handler_names -= _BROWSER_TOOL_NAMES | _GUI_TOOL_NAMES | _RETIRED_GUI_TOOL_NAMES
     return {
         "schemas_without_handlers": sorted(schema_names - handler_names),
         "handlers_without_schemas": sorted(handler_names - schema_names),

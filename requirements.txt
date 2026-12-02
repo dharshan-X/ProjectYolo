@@ -1,4 +1,6 @@
 openai>=1.55.3
+pydantic>=2.0
+jsonschema>=4.0
 litellm>=1.51.0
 python-dotenv==1.0.1
 colorama>=0.4.6
@@ -21,4 +23,5 @@ textual>=0.86.2
 python-docx>=1.1.0
 python-pptx>=1.0.2
 openpyxl>=3.1.5
+PyMuPDF>=1.24
 psutil

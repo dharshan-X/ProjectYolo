@@ -4,6 +4,7 @@ import threading
 from typing import Any, Callable, Dict, List, Optional
 
 from session import Session
+from tool_results import result_is_error as _result_is_error
 
 _AUDIT_REDACTED_KEYS = (
     "api_key",
@@ -16,13 +17,6 @@ _AUDIT_REDACTED_KEYS = (
     "prompt",
     "audio",
     "image",
-)
-_ERROR_RESULT_PREFIXES = (
-    "error:",
-    "error in ",
-    "error after ",
-    "tool execution error:",
-    "mcp execution error:",
 )
 
 
@@ -47,10 +41,6 @@ def _audit_safe_args(arguments: dict) -> dict:
     return safe
 
 
-def _result_is_error(result: str) -> bool:
-    return result.strip().lower().startswith(_ERROR_RESULT_PREFIXES)
-
-
 async def _run_sync_callable(func: Callable, kwargs: dict) -> Any:
     loop = asyncio.get_running_loop()
     future = loop.create_future()
@@ -61,7 +51,10 @@ async def _run_sync_callable(func: Callable, kwargs: dict) -> Any:
         # RuntimeError in that case; swallow it so the thread exits cleanly
         # instead of crashing. The awaiting coroutine is already gone.
         try:
-            loop.call_soon_threadsafe(setter, value)
+            def settle_if_pending():
+                if not future.done():
+                    setter(value)
+            loop.call_soon_threadsafe(settle_if_pending)
         except RuntimeError:
             pass
 
@@ -157,7 +150,7 @@ async def execute_tool_direct(
 
     if signal_handler:
         await emit_signal(
-            f"__TOOL_CALL__:{json.dumps({'name': func_name, 'args': func_args, 'call_id': call_id}, default=str)}"
+            f"__TOOL_CALL__:{json.dumps({'name': func_name, 'args': func_args, 'call_id': call_id, 'id': call_id}, default=str)}"
         )
 
     async def _run_with_history_sync(
@@ -208,6 +201,24 @@ async def execute_tool_direct(
         parts = clean_name.split("__", 2)
         if len(parts) == 3 and parts[1] == "yolo":
             clean_name = parts[2]
+
+    from tools.plan_ops import is_tool_blocked_in_plan_mode
+
+    if is_tool_blocked_in_plan_mode(clean_name):
+        blocked_msg = (
+            f"Error: Action '{clean_name}' is blocked while Plan Mode is active. "
+            "Use read-only tools to explore and call exit_plan_mode(plan=...) when ready to execute."
+        )
+        await emit_signal(
+            f"__TOOL_RESULT__:{json.dumps({'name': func_name, 'result': blocked_msg, 'call_id': call_id, 'id': call_id, 'success': False})}"
+        )
+        audit_log(
+            "tool_result",
+            {"user_id": user_id, "name": func_name, "plan_mode": True},
+            "error",
+            blocked_msg,
+        )
+        return blocked_msg
 
     # ── Path 1: MCP tool ──
     if mcp_manager.get_server_for_tool(func_name) or mcp_manager.get_server_for_tool(clean_name):
@@ -290,6 +301,28 @@ async def execute_tool_direct(
                     tid, obj, session, signal_handler
                 )
 
+            from jsonschema import Draft202012Validator
+            from tools import TOOLS_SCHEMAS
+
+            definition = next(
+                (item["function"] for item in TOOLS_SCHEMAS
+                 if item.get("function", {}).get("name") == clean_name), None
+            )
+            if definition:
+                schema = dict(definition.get("parameters") or {"type": "object"})
+                schema.setdefault("additionalProperties", False)
+                runtime_keys = {"user_id", "session", "router", "confirm_func", "mission_coro"}
+                public_args = {key: value for key, value in func_args.items() if key not in runtime_keys}
+                validation_error = next(Draft202012Validator(schema).iter_errors(public_args), None)
+                if validation_error:
+                    path = ".".join(map(str, validation_error.absolute_path)) or "arguments"
+                    result = f"Error: Invalid arguments for {func_name} at {path} ({validation_error.validator}). Follow the tool schema."
+                    await emit_signal(
+                        f"__TOOL_RESULT__:{json.dumps({'name': func_name, 'result': result, 'call_id': call_id, 'id': call_id, 'success': False})}"
+                    )
+                    audit_log("tool_result", {"user_id": user_id, "name": func_name}, "error", result)
+                    return result
+
             # Retry transient errors
             _NON_RETRYABLE_ERRORS = (
                 FileNotFoundError,
@@ -300,7 +333,9 @@ async def execute_tool_direct(
                 ProcessLookupError,
             )
             _TRANSIENT_ERRORS = (TimeoutError, ConnectionError, OSError)
-            _MAX_RETRIES = 2
+            # A timeout can occur after a write/send succeeded. Retrying arbitrary
+            # side effects can duplicate work; tools must explicitly opt in.
+            _MAX_RETRIES = 2 if getattr(target, "retry_safe", False) is True else 0
             for _attempt in range(_MAX_RETRIES + 1):
                 try:
                     if inspect.iscoroutinefunction(target):
@@ -335,7 +370,7 @@ async def execute_tool_direct(
         else:
             # Tool not found in any registry
             await emit_signal(
-                f"__TOOL_RESULT__:{json.dumps({'name': func_name, 'result': f'Error: {func_name} not found.', 'call_id': call_id})}"
+                f"__TOOL_RESULT__:{json.dumps({'name': func_name, 'result': f'Error: {func_name} not found.', 'call_id': call_id, 'id': call_id, 'success': False})}"
             )
             audit_log(
                 "tool_result",
@@ -347,18 +382,17 @@ async def execute_tool_direct(
 
     # ── Common result handling for both paths ──
     if res is None:
-        res = ""
+        res = "Error: Tool returned no result; completion could not be verified."
     if not isinstance(res, str):
         res = str(res)
 
-    await emit_signal(
-        f"__TOOL_RESULT__:{json.dumps({'name': func_name, 'result': res, 'call_id': call_id})}"
-    )
-
     if isinstance(res, str) and res.startswith("__SEND_FILE__:"):
         sig_res = await emit_signal(res)
-        if sig_res:
-            res = sig_res
+        res = str(sig_res) if sig_res else "Error: File delivery was not acknowledged by the gateway."
+
+    await emit_signal(
+        f"__TOOL_RESULT__:{json.dumps({'name': func_name, 'result': res, 'call_id': call_id, 'id': call_id, 'success': not _result_is_error(res)})}"
+    )
 
     audit_log(
         "tool_result",

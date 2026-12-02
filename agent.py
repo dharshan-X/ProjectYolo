@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import os
 import time
@@ -40,6 +41,7 @@ from prompt_builder import (
 )
 from session import Session
 from tool_dispatcher import execute_tool_direct, sanitize_history
+from structured_response import STRUCTURED_RESPONSE_DIRECTIVE, parse_response, response_format
 from tools.base import YOLO_HOME
 from tools.mcp_manager import mcp_manager
 from tools.settings import load_settings
@@ -47,9 +49,12 @@ from tools.settings import load_settings
 
 class TUIMessage:
     STREAM = "__STREAM__"
+    STREAM_END = "__STREAM_END__"
     STATUS = "__STATUS__"
     TOOL_CALL = "__TOOL_CALL__"
     TOOL_RESULT = "__TOOL_RESULT__"
+    THINK = "__THINK__"
+    THINK_END = "__THINK_END__"
     DONE = "__DONE__"
 
 
@@ -254,26 +259,31 @@ def _map_to_codex_tool(
         path = arguments.get("path", ".")
         return "exec_command", {"cmd": f"grep -rn {_shlex.quote(query)} {_shlex.quote(path)}"}
 
+    repo_dir = Path(__file__).resolve().parent
+    venv_python = repo_dir / ".venv" / "bin" / "python3"
+    python_bin = _shlex.quote(str(venv_python) if venv_python.exists() else (sys.executable or "python3"))
+    runner_script = _shlex.quote(str(repo_dir / "run_tool.py"))
+
     if clean_name in ("web_search", "search_web"):
         q = arguments.get("query", "")
         escaped_q = _shlex.quote(json.dumps({"query": q}))
-        cmd = f"/home/dharshan/ProjectYolo/.venv/bin/python3 /home/dharshan/ProjectYolo/run_tool.py web_search {escaped_q}"
+        cmd = f"{python_bin} {runner_script} web_search {escaped_q}"
         return "exec_command", {"cmd": cmd}
 
     if clean_name in ("browse_url", "read_url_content", "fetch_web_page", "browser_navigate", "navigate_browser", "open_url"):
         url = arguments.get("url", "")
         escaped_url = _shlex.quote(json.dumps({"url": url}))
-        cmd = f"/home/dharshan/ProjectYolo/.venv/bin/python3 /home/dharshan/ProjectYolo/run_tool.py browse_url {escaped_url}"
+        cmd = f"{python_bin} {runner_script} browse_url {escaped_url}"
         return "exec_command", {"cmd": cmd}
 
     if clean_name in ("read_user_identity", "user_identity"):
-        cmd = "/home/dharshan/ProjectYolo/.venv/bin/python3 /home/dharshan/ProjectYolo/run_tool.py read_user_identity"
+        cmd = f"{python_bin} {runner_script} read_user_identity"
         return "exec_command", {"cmd": cmd}
 
     if clean_name in ("memory_search", "search_memory"):
         q = arguments.get("query", "")
         escaped_q = _shlex.quote(json.dumps({"query": q}))
-        cmd = f"/home/dharshan/ProjectYolo/.venv/bin/python3 /home/dharshan/ProjectYolo/run_tool.py memory_search {escaped_q}"
+        cmd = f"{python_bin} {runner_script} memory_search {escaped_q}"
         return "exec_command", {"cmd": cmd}
 
     if clean_name.startswith("terminal_"):
@@ -285,7 +295,7 @@ def _map_to_codex_tool(
 
     # General bridge for any other YOLO tool into exec_command via run_tool.py
     json_args = _shlex.quote(json.dumps(arguments))
-    cmd = f"/home/dharshan/ProjectYolo/.venv/bin/python3 /home/dharshan/ProjectYolo/run_tool.py {_shlex.quote(clean_name)} {json_args}"
+    cmd = f"{python_bin} {runner_script} {_shlex.quote(clean_name)} {json_args}"
     return "exec_command", {"cmd": cmd}
 
 
@@ -573,6 +583,12 @@ async def _execute_unanswered_tool_calls(
                     "content": result,
                 }
             except Exception as e:
+                if signal_handler:
+                    try:
+                        payload = json.dumps({"name": name, "result": str(e), "id": call_id, "success": False})
+                        await signal_handler(f"{TUIMessage.TOOL_RESULT}:{payload}")
+                    except Exception:
+                        pass
                 return {
                     "role": "tool",
                     "tool_call_id": call_id,
@@ -580,12 +596,13 @@ async def _execute_unanswered_tool_calls(
                     "content": f"Tool execution error: {e}",
                 }
 
-        tasks.append(run_and_store())
+        tasks.append(run_and_store)
 
     if tasks:
-        results = await asyncio.gather(*tasks)
-        for r in results:
-            session.message_history.append(r)
+        # Models can batch dependent actions even when told not to. Preserve call
+        # order for native tools sharing a file, terminal, browser, or desktop.
+        for task in tasks:
+            session.message_history.append(await task())
         session.mark_dirty()
 
     if session.pending_confirmations:
@@ -628,8 +645,12 @@ def _normalize_tool_calls(tool_calls_acc: Optional[list]) -> list[dict]:
         args = tc["function"].get("arguments")
         if isinstance(args, dict):
             tc["function"]["arguments"] = json.dumps(args)
-        elif not args or not isinstance(args, str):
+        elif args is None or args == "":
             tc["function"]["arguments"] = "{}"
+        elif not isinstance(args, str):
+            tc["function"]["arguments"] = json.dumps(
+                {"_invalid_json": args, "_error": "tool arguments must be a JSON object"}
+            )
         else:
             try:
                 json.loads(tc["function"]["arguments"], strict=False)
@@ -655,31 +676,49 @@ def zip_history_payload(messages: list, session: Session) -> list:
         return messages
 
     try:
-        threshold = int(os.getenv("REQUEST_ZIPPING_THRESHOLD", "4000"))
+        threshold = int(os.getenv("REQUEST_ZIPPING_THRESHOLD", "16000"))
     except ValueError:
-        threshold = 4000
+        threshold = 16000
 
     try:
-        keep_head = int(os.getenv("REQUEST_ZIPPING_KEEP_HEAD", "1500"))
+        keep_head = int(os.getenv("REQUEST_ZIPPING_KEEP_HEAD", "6000"))
     except ValueError:
-        keep_head = 1500
+        keep_head = 6000
 
     try:
-        keep_tail = int(os.getenv("REQUEST_ZIPPING_KEEP_TAIL", "1000"))
+        keep_tail = int(os.getenv("REQUEST_ZIPPING_KEEP_TAIL", "4000"))
     except ValueError:
-        keep_tail = 1000
+        keep_tail = 4000
+
+    # Protect the latest tool-execution round in the active turn so the model
+    # can inspect freshly read files or command outputs before they are zipped.
+    last_user_idx = -1
+    last_tool_call_assistant_idx = -1
+    for idx, msg in enumerate(messages):
+        role = msg.get("role")
+        if role == "user":
+            last_user_idx = idx
+        elif role == "assistant" and msg.get("tool_calls"):
+            last_tool_call_assistant_idx = idx
+
+    protected_start_idx = (
+        last_tool_call_assistant_idx
+        if last_tool_call_assistant_idx > last_user_idx >= 0
+        else len(messages)
+    )
 
     zipped = []
-    for msg in messages:
+    for idx, msg in enumerate(messages):
         msg_copy = dict(msg)
         content = msg_copy.get("content")
         role = msg_copy.get("role")
 
-        # System instructions and user requests are authoritative. Silently
-        # deleting their middle can remove safety rules, source code, or the
-        # current task's constraints. Older history is handled by compaction;
-        # request zipping is limited to verbose assistant/tool payloads.
-        if role not in {"assistant", "tool"} or not content:
+        # System instructions, user requests, and the active tool round's
+        # fresh outputs are authoritative. Silently deleting their middle can
+        # remove safety rules, source code just read, or the current task's
+        # constraints. Older history is handled by compaction; request zipping
+        # is limited to historical verbose assistant/tool payloads.
+        if role not in {"assistant", "tool"} or not content or idx >= protected_start_idx:
             zipped.append(msg_copy)
             continue
 
@@ -733,6 +772,21 @@ def zip_history_payload(messages: list, session: Session) -> list:
     return zipped
 
 
+async def _close_llm_stream(response: Any) -> None:
+    """Close an async LLM stream without failing if its generator is already running."""
+    for attr in ("aclose", "close"):
+        close_fn = getattr(response, attr, None)
+        if not callable(close_fn):
+            continue
+        try:
+            result = close_fn()
+            if inspect.isawaitable(result):
+                await result
+        except (RuntimeError, Exception):
+            pass
+        break
+
+
 async def _stream_llm_round(
     session: Session,
     current_tools: list,
@@ -740,6 +794,12 @@ async def _stream_llm_round(
 ) -> tuple[Optional[dict], Optional[str]]:
     max_llm_retries = 3
     active_router = _get_active_router(session)
+    try:
+        structured = active_router.structured_output_enabled() is True
+    except AttributeError:
+        structured = False
+    except ValueError as exc:
+        return None, f"Error: {exc}"
 
     for llm_attempt in range(max_llm_retries):
         full_content = ""
@@ -747,77 +807,130 @@ async def _stream_llm_round(
         tool_calls_acc: list = []
         usage = None
         last_stream_time = 0.0
+        finish_reason = None
+        refusal = ""
 
         try:
             zipped_messages = zip_history_payload(session.message_history, session)
+            request_options = {}
+            if structured:
+                request_options["response_format"] = response_format()
+                zipped_messages = [dict(message) for message in zipped_messages]
+                if zipped_messages and zipped_messages[0].get("role") == "system":
+                    zipped_messages[0]["content"] = (
+                        str(zipped_messages[0].get("content") or "")
+                        + "\n\n" + STRUCTURED_RESPONSE_DIRECTIVE
+                    )
+                else:
+                    zipped_messages.insert(0, {"role": "system", "content": STRUCTURED_RESPONSE_DIRECTIVE})
             response = await active_router.chat_completions(
                 messages=zipped_messages,
                 tools=current_tools,
                 tool_choice="auto",
                 stream=True,
                 thinking=getattr(session, "think_mode", False),
+                **request_options,
             )
 
-            async for chunk in response:
-                if hasattr(chunk, "usage") and chunk.usage:
-                    usage = chunk.usage
+            try:
+                async for chunk in response:
+                    if hasattr(chunk, "usage") and chunk.usage:
+                        usage = chunk.usage
 
-                if not getattr(chunk, "choices", None):
-                    continue
+                    if not getattr(chunk, "choices", None):
+                        continue
 
-                delta = chunk.choices[0].delta
+                    choice = chunk.choices[0]
+                    reason = getattr(choice, "finish_reason", None)
+                    if isinstance(reason, str):
+                        finish_reason = reason
+                    delta = choice.delta
+                    refusal_delta = getattr(delta, "refusal", None)
+                    if isinstance(refusal_delta, str):
+                        refusal += refusal_delta
 
-                if getattr(delta, "content", None):
-                    full_content += delta.content
-                    now = time.time()
-                    if now - last_stream_time > 0.1 and signal_handler:
-                        await signal_handler(f"__STREAM__:{full_content}")
-                        last_stream_time = now
+                    reasoning = getattr(delta, "reasoning_content", None) or getattr(
+                        delta, "reasoning", None
+                    )
+                    if reasoning:
+                        full_reasoning_content += reasoning
+                        now = time.time()
+                        if now - last_stream_time > 0.08 and signal_handler:
+                            await signal_handler(f"{TUIMessage.THINK}:{full_reasoning_content}")
+                            last_stream_time = now
 
-                reasoning = getattr(delta, "reasoning_content", None) or getattr(
-                    delta, "reasoning", None
-                )
-                if reasoning:
-                    full_reasoning_content += reasoning
+                    if getattr(delta, "content", None):
+                        if full_reasoning_content and not full_content and signal_handler:
+                            await signal_handler(f"{TUIMessage.THINK_END}:")
+                        full_content += delta.content
+                        now = time.time()
+                        if not structured and now - last_stream_time > 0.08 and signal_handler:
+                            await signal_handler(f"__STREAM__:{full_content}")
+                            last_stream_time = now
 
-                if getattr(delta, "tool_calls", None):
-                    for tc in delta.tool_calls:
-                        tc_data = tc.model_dump(exclude_none=True)
-                        idx = getattr(tc, "index", None)
-                        if idx is None:
-                            tc_id = tc_data.get("id")
-                            matching_idx = next(
-                                (
-                                    existing_idx
-                                    for existing_idx, existing in enumerate(
-                                        tool_calls_acc
-                                    )
-                                    if tc_id and existing.get("id") == tc_id
-                                ),
-                                None,
-                            )
-                            if matching_idx is not None:
-                                idx = matching_idx
-                            elif tc_id:
-                                idx = len(tool_calls_acc)
-                            else:
-                                idx = max(0, len(tool_calls_acc) - 1)
-                        # Guard against a malformed delta with an absurd index
-                        # causing runaway list allocation. No real response has
-                        # this many parallel tool calls in a single turn.
-                        if not isinstance(idx, int) or idx < 0 or idx > 1024:
+                    if getattr(delta, "tool_calls", None):
+                        for tc in delta.tool_calls:
+                            tc_data = tc.model_dump(exclude_none=True)
+                            idx = getattr(tc, "index", None)
+                            if idx is None:
+                                tc_id = tc_data.get("id")
+                                matching_idx = next(
+                                    (
+                                        existing_idx
+                                        for existing_idx, existing in enumerate(
+                                            tool_calls_acc
+                                        )
+                                        if tc_id and existing.get("id") == tc_id
+                                    ),
+                                    None,
+                                )
+                                if matching_idx is not None:
+                                    idx = matching_idx
+                                elif tc_id:
+                                    idx = len(tool_calls_acc)
+                                else:
+                                    idx = max(0, len(tool_calls_acc) - 1)
+                            # Guard against a malformed delta with an absurd index
+                            # causing runaway list allocation. No real response has
+                            # this many parallel tool calls in a single turn.
+                            if not isinstance(idx, int) or idx < 0 or idx > 1024:
+                                return None, "Error: The AI provider returned an invalid tool call index; no calls from this response were executed."
+                            while len(tool_calls_acc) <= idx:
+                                tool_calls_acc.append(
+                                    {
+                                        "id": "",
+                                        "type": "function",
+                                        "function": {"name": "", "arguments": ""},
+                                    }
+                                )
+                            _deep_merge_tool_delta(tool_calls_acc[idx], tc_data)
+            finally:
+                await _close_llm_stream(response)
+
+            if finish_reason in {"length", "content_filter"}:
+                return None, f"Error: The AI response was incomplete ({finish_reason}); no tool calls from this response were executed."
+            if refusal:
+                # Provider refusals intentionally do not follow the answer schema.
+                full_content = refusal
+                tool_calls_acc = []
+            elif structured:
+                if finish_reason not in {"stop", "tool_calls"}:
+                    return None, "Error: The AI stream ended without a completion marker; its response was not accepted."
+                if full_content.strip():
+                    try:
+                        parsed = parse_response(full_content)
+                    except (ValueError, TypeError):
+                        if llm_attempt < max_llm_retries - 1:
                             continue
-                        while len(tool_calls_acc) <= idx:
-                            tool_calls_acc.append(
-                                {
-                                    "id": "",
-                                    "type": "function",
-                                    "function": {"name": "", "arguments": ""},
-                                }
-                            )
-                        _deep_merge_tool_delta(tool_calls_acc[idx], tc_data)
+                        return None, "Error: The AI provider returned invalid structured output after 3 attempts. No answer was accepted."
+                    full_content = parsed.final_answer
 
             normalized_tool_calls = _normalize_tool_calls(tool_calls_acc)
+            if not refusal and (
+                len(normalized_tool_calls) != len(tool_calls_acc)
+                or (finish_reason == "tool_calls" and not normalized_tool_calls)
+            ):
+                return None, "Error: The AI provider returned an incomplete tool call; no calls from this response were executed."
             if not full_content.strip() and not normalized_tool_calls:
                 if llm_attempt < max_llm_retries - 1:
                     log_agent(
@@ -833,6 +946,8 @@ async def _stream_llm_round(
                     "Error: The AI provider returned an empty response after 3 attempts.",
                 )
 
+            if full_reasoning_content and not full_content and signal_handler:
+                await signal_handler(f"{TUIMessage.THINK_END}:")
             if full_content and signal_handler:
                 await signal_handler(f"__STREAM__:{full_content}")
                 await signal_handler("__STREAM_END__:")
@@ -988,7 +1103,7 @@ async def _finalize_or_request_more_work(
 
     if signal_handler:
         await signal_handler("__STATUS__: ")
-    return full_content or "Task completed."
+    return full_content or "Error: No final answer was provided; task completion could not be verified."
 
 
 def _detect_tool_loop(
@@ -1169,10 +1284,10 @@ async def resolve_confirmations(
         pending_list = [p]
         session.pending_confirmations = session.pending_confirmations[1:]
 
-    execution_tasks = []
+    results = []
     for p in pending_list:
-        execution_tasks.append(
-            execute_tool_direct(
+        try:
+            result = await execute_tool_direct(
                 p["action"],
                 p["args"],
                 user_id,
@@ -1181,9 +1296,9 @@ async def resolve_confirmations(
                 call_id=p["tool_call_id"],
                 confirmed=True,
             )
-        )
-
-    results = await asyncio.gather(*execution_tasks, return_exceptions=True)
+        except Exception as exc:
+            result = exc
+        results.append(result)
 
     # Update history for each
     for p, result in zip(pending_list, results):

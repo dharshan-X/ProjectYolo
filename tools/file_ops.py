@@ -7,6 +7,7 @@ import shutil
 from typing import Callable, Optional
 
 from tools.base import audit_log, resolve_and_verify_path, _get_int_env
+from tools.codebase_ops import notify_file_changed, notify_file_deleted
 
 
 MAX_READ_CHARS = _get_int_env("MAX_FILE_READ_CHARS", 120000)
@@ -51,6 +52,7 @@ def write_file(path: str, content: str, confirm_func: Optional[Callable] = None)
 
         resolved.parent.mkdir(parents=True, exist_ok=True)
         resolved.write_text(content, encoding="utf-8")
+        notify_file_changed(resolved)
         audit_log("write_file", {"path": path}, "success")
         return f"Successfully wrote to '{path}'."
     except Exception as e:
@@ -84,6 +86,7 @@ def edit_file(
 
         new_content = content.replace(old_text, new_text, 1)
         resolved.write_text(new_content, encoding="utf-8")
+        notify_file_changed(resolved)
         audit_log("edit_file", {"path": path}, "success")
         return f"Successfully edited '{path}'."
     except Exception as e:
@@ -104,6 +107,7 @@ def delete_file(path: str, confirm_func: Optional[Callable] = None) -> str:
             shutil.rmtree(resolved)
         else:
             resolved.unlink()
+        notify_file_deleted(resolved)
         audit_log("delete_file", {"path": path}, "success")
         return f"Successfully deleted '{path}'."
     except Exception as e:
@@ -127,6 +131,7 @@ def copy_file(src: str, dest: str, confirm_func: Optional[Callable] = None) -> s
             shutil.copytree(s_resolved, d_resolved, dirs_exist_ok=True)
         else:
             shutil.copy2(s_resolved, d_resolved)
+        notify_file_changed(d_resolved)
         audit_log("copy_file", {"src": src, "dest": dest}, "success")
         return f"Successfully copied '{src}' to '{dest}'."
     except Exception as e:
@@ -147,6 +152,8 @@ def move_file(src: str, dest: str, confirm_func: Optional[Callable] = None) -> s
 
         d_resolved.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(s_resolved), str(d_resolved))
+        notify_file_deleted(s_resolved)
+        notify_file_changed(d_resolved)
         audit_log("move_file", {"src": src, "dest": dest}, "success")
         return f"Successfully moved '{src}' to '{dest}'."
     except Exception as e:
@@ -240,11 +247,19 @@ def search_in_file(
 
 @register_tool()
 def send_to_telegram(path: str, confirm_func: Optional[Callable] = None) -> str:
-    """Signal the bot to upload a file to the user."""
+    """Signal the bot to upload a file to the user after validating file integrity."""
     try:
         resolved = resolve_and_verify_path(path, confirm_func)
         if not resolved.is_file():
             return f"Error: '{path}' is not a file."
+
+        from tools.artifact_validation import validate_artifact_file
+
+        report = validate_artifact_file(resolved, confirm_func=lambda *_: True)
+        if not report["valid"]:
+            err_msg = "; ".join(report["errors"])
+            audit_log("send_to_telegram", {"path": path}, "error", err_msg)
+            return f"Error: File '{path}' failed validation before delivery ({err_msg})."
 
         # We return a special prefix that the bot will catch
         audit_log("send_to_telegram", {"path": path}, "success")

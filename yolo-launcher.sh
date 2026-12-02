@@ -3,10 +3,10 @@
 # Hide cursor on exit if script is interrupted
 trap 'tput cnorm; exit 1' INT
 
-echo -e "\033[1;36m🚀 YOLO Interactive Launcher\033[0m"
-echo "============================="
+echo -e "\033[1;36m《 Manas: Ciel 》 Interactive Launcher\033[0m"
+echo "======================================"
 
-YOLO_BASE="/home/dharshan/ProjectYolo"
+YOLO_BASE="/home/dharshan/Projects/ProjectYolo"
 
 # Function to render an interactive arrow-key menu
 interactive_menu() {
@@ -105,7 +105,7 @@ DIR_OPTIONS=(
     "Type path manually"
 )
 
-DIR_CHOICE=$(interactive_menu "Where would you like Yolo to operate?" "${DIR_OPTIONS[@]}")
+DIR_CHOICE=$(interactive_menu "Where would you like Ciel to operate?" "${DIR_OPTIONS[@]}")
 
 case "$DIR_CHOICE" in
     1) WORK_DIR="$HOME" ;;
@@ -165,18 +165,27 @@ INT_OPTIONS=(
 
 INT_CHOICE=$(interactive_menu "Select interface to launch:" "${INT_OPTIONS[@]}")
 
+PYTHON_BIN="python3"
+if [ -x "$YOLO_BASE/.venv/bin/python3" ]; then
+    PYTHON_BIN="$YOLO_BASE/.venv/bin/python3"
+fi
+
 case "$INT_CHOICE" in
-    1) CMD="python3 $YOLO_BASE/tui.py" ;;
-    2) CMD="python3 $YOLO_BASE/bot.py" ;;
-    3) CMD="python3 $YOLO_BASE/discord_gateway.py" ;;
+    1) CMD="\"$PYTHON_BIN\" \"$YOLO_BASE/tui.py\"" ;;
+    2) CMD="\"$PYTHON_BIN\" \"$YOLO_BASE/bot.py\"" ;;
+    3) CMD="\"$PYTHON_BIN\" \"$YOLO_BASE/discord_gateway.py\"" ;;
     4) 
        export YOLO_CWD="$WORK_DIR"
-       CMD="npm start --prefix $YOLO_BASE/desktop" 
+       if [ ! -f "$YOLO_BASE/desktop/node_modules/electron/path.txt" ] && [ -f "$YOLO_BASE/desktop/node_modules/electron/install.js" ]; then
+           echo -e "\033[1;33mRepairing Electron runtime binary...\033[0m"
+           (cd "$YOLO_BASE/desktop" && node node_modules/electron/install.js)
+       fi
+       CMD="npm start --prefix \"$YOLO_BASE/desktop\"" 
        ;;
-    5) CMD="python3 $YOLO_BASE/server.py --mode all" ;;
-    *) CMD="python3 $YOLO_BASE/cli.py" ;;
+    5) CMD="\"$PYTHON_BIN\" \"$YOLO_BASE/server.py\" --mode all" ;;
+    *) CMD="\"$PYTHON_BIN\" \"$YOLO_BASE/cli.py\"" ;;
 esac
 
-echo -e "\n\033[1;36mStarting YOLO...\033[0m"
+echo -e "\n\033[1;36mStarting Ciel...\033[0m"
 cd "$WORK_DIR" || exit 1
 eval "$CMD"

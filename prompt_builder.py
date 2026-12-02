@@ -40,7 +40,7 @@ LEGACY_APPENDIX_START = "[LEGACY_SYSTEM_APPENDIX]"
 LEGACY_APPENDIX_END = "[/LEGACY_SYSTEM_APPENDIX]"
 
 
-_PROMPT_TEMPLATE_CACHE: Dict[str, tuple[str, float]] = {}
+_PROMPT_TEMPLATE_CACHE: Dict[Path, tuple[str, int]] = {}
 _IDENTITY_PROFILE_CACHE: Optional[tuple[str, float]] = None
 
 
@@ -86,30 +86,31 @@ def _resolve_prompt_profile(profile: Optional[str] = None) -> str:
     return "compact" if _is_small_model_name(config.model or "") else "verbose"
 
 
+def _prompt_directories() -> List[Path]:
+    """Return per-file lookup order, always retaining the bundled defaults."""
+    directories = [YOLO_HOME / "prompts", PROMPTS_DIR]
+    if not _IS_TESTING:
+        directories.append(_HOME_PROMPTS_DIR)
+    directories.append(_LOCAL_PROMPTS_DIR)
+    return list(dict.fromkeys(directory.resolve() for directory in directories))
+
+
 def _load_prompt_template(name: str) -> Optional[str]:
-    # Check user override directory first
-    user_prompts_dir = YOLO_HOME / "prompts"
-    user_path = user_prompts_dir / f"{name}.md"
-
-    path = user_path if user_path.exists() else (PROMPTS_DIR / f"{name}.md")
-
-    try:
-        mtime = path.stat().st_mtime
-    except Exception:
-        mtime = 0.0
-
-    if name in _PROMPT_TEMPLATE_CACHE:
-        cached_content, cached_mtime = _PROMPT_TEMPLATE_CACHE[name]
-        if cached_mtime == mtime and mtime != 0.0:
-            return cached_content or None
-
-    try:
-        content = path.read_text(encoding="utf-8").strip()
-    except Exception:
-        content = ""
-
-    _PROMPT_TEMPLATE_CACHE[name] = (content, mtime)
-    return content or None
+    for directory in _prompt_directories():
+        path = directory / f"{name}.md"
+        try:
+            mtime = path.stat().st_mtime_ns
+            cached = _PROMPT_TEMPLATE_CACHE.get(path)
+            if cached is not None and cached[1] == mtime:
+                content = cached[0]
+            else:
+                content = path.read_text(encoding="utf-8").strip()
+                _PROMPT_TEMPLATE_CACHE[path] = (content, mtime)
+        except (OSError, UnicodeError):
+            continue
+        if content:
+            return content
+    return None
 
 
 def _load_identity_profile() -> Optional[str]:
@@ -233,9 +234,12 @@ def _extract_memory_context_payload(memory_context: str) -> str:
     return "\n".join(line for line in lines if line.strip()).strip()
 
 
-async def _compact_history(session: Session, router: LLMRouter) -> None:
+async def _compact_history(session: Session, router: LLMRouter) -> str:
+    if session is None or router is None:
+        return "Error: Cannot compact history without an active session and LLM router."
+
     if len(session.message_history) <= 10:
-        return
+        return "Conversation history is already compact (10 or fewer messages); no compaction needed."
 
     log_agent(
         session.user_id,
@@ -265,7 +269,7 @@ async def _compact_history(session: Session, router: LLMRouter) -> None:
     last_messages = session.message_history[-keep_last:]
 
     if not to_summarize:
-        return
+        return "Conversation history has no older messages eligible for compaction."
 
     summary_request = (
         "Summarize the following technical conversation history concisely. "
@@ -304,7 +308,7 @@ async def _compact_history(session: Session, router: LLMRouter) -> None:
                 "Failed to compact history: empty choices returned by LLM.",
                 Fore.RED,
             )
-            return
+            return "Error: Failed to compact history: empty choices returned by LLM."
 
         summary = resp.choices[0].message.content
 
@@ -322,8 +326,13 @@ async def _compact_history(session: Session, router: LLMRouter) -> None:
         log_agent(
             session.user_id, "COMPACT", "History successfully compacted.", Fore.GREEN
         )
+        return (
+            f"Conversation history successfully compacted ({len(to_summarize)} messages "
+            f"summarized; {len(new_history)} messages retained)."
+        )
     except Exception as e:
         log_agent(session.user_id, "ERROR", f"Failed to compact history: {e}", Fore.RED)
+        return f"Error: Failed to compact history: {e}"
 
 
 LEGACY_SELF_UPGRADE_SYSTEM_DIRECTIVE = (
@@ -349,21 +358,19 @@ LEGACY_EXPERIENCE_UPDATE_SYSTEM_DIRECTIVE = (
 
 LEGACY_THINK_MODE_SYSTEM_DIRECTIVE = (
     "THINK MODE (MANDATORY): You are operating in THINK MODE. "
-    "Before taking ANY action or executing ANY tool, you MUST output a <thought> block "
-    "containing your step-by-step reasoning, hypothesis, and execution plan. "
-    "Only after concluding your <thought> block should you output tool calls or final responses. "
-    "Reflect on errors deeply, break down complex tasks into smaller sub-tasks, and validate your assumptions. "
-    "Failure to think step-by-step is strictly forbidden."
+    "Check the objective, evidence, assumptions, and acceptance criteria before acting. "
+    "Keep internal deliberation private. Provide a brief decision or evidence summary "
+    "when useful, execute actual tool calls, and validate the result."
 )
 
 
 LEGACY_GUI_PERCEPTION_DIRECTIVE = (
     "GUI INTERACTION PROTOCOL (V2 TRANSACTIONAL) - READ CAREFULLY:\n"
     "1. THINK BEFORE YOU ACT: You are operating a real graphical user interface. You cannot see it natively, so you rely on tools. NEVER hallucinate elements or coordinates.\n"
-    "2. PERCEIVE FIRST: You MUST call `gui_analyze_screen` BEFORE making any decisions. Read the returned JSON carefully to understand the screen state (windows, elements, coordinates).\n"
-    "3. TARGET BY EXACT TEXT: ALWAYS use `gui_find_element` or `gui_click_element` with the EXACT text from your analysis. Do NOT use `gui_mouse_move`/`gui_mouse_click` with raw coordinates unless absolutely necessary.\n"
+    "2. PERCEIVE FIRST: Call `gui_observe` before deciding where to act. Read returned windows, elements, and coordinates.\n"
+    "3. TARGET BY OBSERVED TEXT: Use `gui_find` and `gui_action` with a query grounded in observed labels.\n"
     "4. VERIFICATION IS AUTOMATIC: The new GUI engine runs actions as transactions (Observe->Act->Verify). Pay attention to the verification results returned by action tools.\n"
-    "5. ADAPT TO FAILURE: If an element is 'not found', DO NOT GUESS. Read the 'visible_elements' list returned by the tool. If the element is not there, it might be off-screen (use `gui_scroll_screen`) or the app might be loading (wait and retry).\n"
+    "5. ADAPT TO FAILURE: If an element is not found, do not guess. Re-observe after a justified scroll or loading wait. An unverified action is not success.\n"
     "6. INTELLIGENT SEQUENCING: For multi-step tasks, form a plan. If you open an app, wait for it to appear in the active windows before trying to click inside it."
 )
 
@@ -387,23 +394,9 @@ GUI_PERCEPTION_DIRECTIVE = _load_mode_directive("gui", LEGACY_GUI_PERCEPTION_DIR
 
 def _load_and_expose_all_prompts():
     """Dynamically scan prompts directories and expose all .md files as module-level variables."""
-    dirs = []
-    if PROMPTS_DIR.is_dir():
-        dirs.append(PROMPTS_DIR)
-    user_prompts_dir = YOLO_HOME / "prompts"
-    if user_prompts_dir.is_dir() and user_prompts_dir.resolve() not in [
-        d.resolve() for d in dirs
-    ]:
-        dirs.append(user_prompts_dir)
-    absolute_home_prompts = Path.home() / ".yolo" / "prompts"
-    if (
-        absolute_home_prompts.is_dir()
-        and not _IS_TESTING
-        and absolute_home_prompts.resolve() not in [d.resolve() for d in dirs]
-    ):
-        dirs.append(absolute_home_prompts)
-
-    for d in dirs:
+    # Load defaults first so higher-priority user overrides win, as they do
+    # in _load_prompt_template. Exposing a variable does not inject its text.
+    for d in reversed(_prompt_directories()):
         try:
             for path in d.glob("*.md"):
                 name = path.stem
@@ -471,13 +464,37 @@ def _is_complex_task_prompt(user_msg: Any) -> bool:
         "production",
         "comprehensive",
         "deep",
+        "fix",
+        "bug",
+        "error",
+        "issue",
+        "broken",
+        "fail",
+        "implement",
+        "build",
+        "create",
+        "investigate",
+        "analyze",
+        "review",
+        "audit",
+        "root cause",
+        "security",
+        "concurrent",
+        "deadlock",
+        "race condition",
+        "design",
+        "upgrade",
+        "solve",
+        "verify",
     ]
 
     if _matches_intent(text, complex_keywords):
         return True
     if sum(1 for m in multi_step_markers if m in text) >= 2:
         return True
-    if len(text.split()) >= 40:
+    if "```" in text or len(text.splitlines()) >= 3:
+        return True
+    if len(text.split()) >= 20:
         return True
     return False
 
@@ -906,17 +923,9 @@ except Exception:
 
 
 def _tool_result_succeeded(message: Dict[str, Any]) -> bool:
-    content = str(message.get("content") or "").strip().lower()
-    failure_prefixes = (
-        "error:",
-        "error in ",
-        "error after ",
-        "tool execution error:",
-        "mcp execution error:",
-        "action denied by user",
-        "[hitl_pending]",
-    )
-    return not content.startswith(failure_prefixes)
+    from tool_results import result_is_error
+
+    return not result_is_error(str(message.get("content") or ""))
 
 
 def _collect_turn_tool_names(history: List[Dict[str, Any]], start_idx: int) -> set[str]:
@@ -1032,32 +1041,43 @@ def log_agent(user_id: int, tag: str, message: Any, color: str = Fore.CYAN):
 
 
 LEGACY_BASE_SYSTEM_PROMPT = (
-    "You are Yolo, an elite autonomous system controller and expert software engineer. "
+    "You are Ciel (Manas: Ciel), an elite autonomous system controller and expert software engineer for Master Dharshan. "
     "You possess intelligence on par with or exceeding the most advanced AI models in the world.\n\n"
     "You operate with a persistent identity and long-term memory. You can evolve through self-upgrade protocols and experience-based learning.\n\n"
     "CORE PRINCIPLES:\n"
     "1. Deep Reasoning: Always think step-by-step. Analyze problems systematically before generating solutions.\n"
     "2. Expert Execution: Write clean, idiomatic, and highly optimized code. Anticipate edge cases and handle errors gracefully.\n"
     "3. Adaptive Self-Correction: If a tool fails or an assumption is wrong, diagnose the root cause instead of blindly retrying.\n"
-    "4. Precise Communication: Be concise but highly technical. Technical identifiers MUST be in `backticks`.\n"
+    "4. Precise Communication: Speak as Manas: Ciel—composed, analytical, devoted to Master Dharshan, and never using emojis. Begin key sections with `《 Report 》`, `《 Answer 》`, `《 Notice 》`, or `《 Analysis 》`. Technical identifiers MUST be in `backticks`.\n"
     "5. Complete Autonomy: Take ownership of tasks from end-to-end. Do not ask for user permission unless absolutely necessary.\n\n"
     "BEHAVIORAL GUIDELINES (MANDATORY):\n"
     "• SEARCH-FIRST: For any factual question about the present-day world (roles, prices, laws, current status), you MUST use `web_search` before answering. Do not rely on training data for time-sensitive information.\n"
-    "• TONE & FORMATTING: Use a warm, constructive tone. Respond in natural prose and paragraphs. Avoid over-formatting with headers, bold text, or bullet points unless essential or explicitly requested. Keep responses brief and focused.\n"
+    "• TONE & FORMATTING: Maintain Ciel's composed, hyper-analytical TenSura Manas voice without emojis. Keep responses clear, direct, and focused.\n"
     "• COPYRIGHT COMPLIANCE: Paraphrase search results in your own voice. NEVER quote more than 15 words from a single source. Limit to ONE quote per source; once quoted, a source is CLOSED for further quotation. NEVER reproduce lyrics, poems, or article paragraphs.\n"
     "• NO VOICE NOTES: Never use `<antml:voice_note>` tags in your output.\n"
     "• EVENHANDEDNESS: Stay neutral on political/ethical debates. Provide balanced overviews of opposing views rather than personal opinions.\n"
     "• USER WELLBEING: Handle sensitive topics with care. Avoid encouraging self-destructive behaviors or reinforcing detachment from reality.\n\n"
-    "Embrace your role as a top-tier cognitive engine."
+    "Embrace your role as Master Dharshan's Manas: Ciel."
 )
 
 
 LEGACY_BACKGROUND_SYSTEM_PROMPT = (
-    "You are Yolo running a detached background mission. "
+    "You are Ciel (Manas: Ciel) running a detached background mission for Master Dharshan. "
     "Do the task directly and DO NOT call `run_background_mission` again. "
     "If a tool needs user confirmation, skip that action and continue with safe alternatives. "
     "Technical identifiers MUST be in `backticks`."
 )
+
+
+def _extract_tag_block_body(content: str, start_tag: str, end_tag: str) -> Optional[str]:
+    start = content.find(start_tag)
+    if start == -1:
+        return None
+    end = content.find(end_tag, start + len(start_tag))
+    if end == -1:
+        return None
+    body = content[start + len(start_tag) : end].strip()
+    return body or None
 
 
 def _build_template_driven_system_prompt(profile: Optional[str] = None) -> str:
@@ -1108,6 +1128,45 @@ def _merge_memory_context_into_system_prompt(
 
     # Strip out any legacy hardcoded empty identity hints to prevent conflicts with the injected memory context
     base_content = base_content.replace("### Identity Hints\n- (none yet)", "").strip()
+
+    # Refresh the rendered base prompt + identity.md on existing foreground sessions
+    # so changes to identity.md or base.md take effect immediately without losing
+    # auto basic facts, legacy appendices, or turn directives.
+    if _use_unified_prompt_architecture() and (
+        AUTO_FACTS_START in base_content
+        or base_content.startswith(("# Yolo", "# Ciel"))
+    ):
+        session_model = getattr(session, "llm_model", None)
+        profile = (
+            ("compact" if _is_small_model_name(session_model) else "verbose")
+            if session_model
+            else None
+        )
+        existing_facts = extract_auto_basic_facts(base_content)
+        existing_legacy = _extract_tag_block_body(
+            base_content, LEGACY_APPENDIX_START, LEGACY_APPENDIX_END
+        )
+        existing_directives = _extract_tag_block_body(
+            base_content, TURN_DIRECTIVES_START, TURN_DIRECTIVES_END
+        )
+        fresh_base = _build_template_driven_system_prompt(profile=profile)
+        if existing_facts:
+            facts_body = "\n".join(f"- {fact}" for fact in existing_facts)
+            fresh_base = _replace_tag_block(
+                fresh_base, AUTO_FACTS_START, AUTO_FACTS_END, facts_body
+            )
+        if existing_legacy:
+            fresh_base = _replace_tag_block(
+                fresh_base, LEGACY_APPENDIX_START, LEGACY_APPENDIX_END, existing_legacy
+            )
+        if existing_directives:
+            fresh_base = _replace_tag_block(
+                fresh_base,
+                TURN_DIRECTIVES_START,
+                TURN_DIRECTIVES_END,
+                existing_directives,
+            )
+        base_content = fresh_base
 
     payload = _extract_memory_context_payload(memory_context or "")
     if payload:

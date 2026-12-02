@@ -210,6 +210,32 @@ def cancel_all_workers(user_id: int) -> str:
     return f"Cancelled {len(worker_ids)} worker(s) in DB, {cancelled_count} running coroutine(s) stopped."
 
 
+def cancel_worker(user_id: int, task_id: str) -> str:
+    """Cancel one owned role worker from a UI without affecting other tasks."""
+    from worker import _active_workers
+
+    with _conn_ctx() as conn:
+        row = conn.execute(
+            "SELECT status FROM background_tasks "
+            "WHERE user_id = ? AND task_id = ? AND task_id GLOB 'w_*'",
+            (user_id, task_id),
+        ).fetchone()
+        if row is None:
+            return "Worker not found in this user's session."
+        if row[0] not in {"running", "needs_help"}:
+            return f"Worker {task_id} is already {row[0]}."
+        conn.execute(
+            "UPDATE background_tasks SET status = 'cancelled', result = ? "
+            "WHERE user_id = ? AND task_id = ?",
+            ("Stopped by the user.", user_id, task_id),
+        )
+    task = _active_workers.get(task_id)
+    if task is not None and not task.done():
+        task.cancel()
+    audit_log("cancel_worker", {"user_id": user_id, "task_id": task_id}, "success")
+    return f"Worker {task_id} stopped."
+
+
 
 
 @register_tool()

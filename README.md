@@ -310,12 +310,22 @@ graph TD
 
 ## Configuration
 
+### Validated answers and tool evidence
+
+`YOLO_STRUCTURED_OUTPUT=auto` enables a strict ordered JSON response on known supported official OpenAI models. `thinking` comes before `final_answer`; it contains a brief evidence and uncertainty summary. Only the validated `final_answer` is displayed. Native function calls remain available. Malformed JSON gets at most three attempts; refusals and incomplete responses are handled explicitly, with no silent plain-text fallback.
+
+For an endpoint that supports strict JSON Schema (such as a compatible Gemini or vLLM deployment), set `YOLO_STRUCTURED_OUTPUT=on`. Use `off` for plain text. Custom endpoints and routed models require explicit opt-in because support varies. Unsupported schemas produce an error; they do not force a model to gain reasoning capabilities.
+
+Schema ordering enforces format, not truth. YOLO still needs evidence from actual tool results and must state uncertainty when verification is missing. Zero hallucinations cannot be guaranteed. See the [OpenAI Structured Outputs guide](https://developers.openai.com/api/docs/guides/structured-outputs).
+
+Native tool batches execute in order to avoid read/write and GUI races. Tool dispatch validates native arguments before execution, preserves shell exit failures and MCP error flags, and requires gateway acknowledgment for file delivery. Tools retry transient failures only when explicitly registered with `retry_safe=True`; a timed-out write or send may already have happened. GUI tools use `gui_observe`, `gui_find`, and `gui_action`, and report unverified outcomes when input produces no observable transition.
+
 Copy the example config and adjust as necessary:
 ```bash
 cp .env.example .env
 ```
 Key Variables:
-- `LLM_PROVIDER`: `auto`, `openai`, `anthropic`, `openrouter`, or `compatible`
+- `LLM_PROVIDER`: `auto`, `openai`, `anthropic`, `gemini`, `openrouter`, or `compatible`
 - `OPENAI_API_KEY`: API Key for the default intelligence engine.
 - `TELEGRAM_BOT_TOKEN`: Token from BotFather for the Telegram gateway.
 - `TELEGRAM_ALLOWED_USER_IDS`: Comma-separated list of your Telegram Account IDs for authorization.
@@ -344,6 +354,24 @@ You can directly interact with the agent from the terminal for local testing:
 ```bash
 python cli.py
 ```
+
+In an interactive terminal this opens **Yolo Code**, with a charcoal canvas,
+orange welcome card, current model and directory, recent activity, and a focused
+prompt. The layout adapts to narrow terminals. Use `python cli.py --no-tui` for
+the classic REPL, or `python cli.py --user-id 7` to select a local session.
+
+| TUI command | Action |
+| --- | --- |
+| `/resume` | Show the saved conversation |
+| `/work` or `Ctrl+B` | Toggle the operations panel, logs, and timers |
+| `/mode safe` or `/mode yolo` | Select action approval behavior |
+| `/clear` | Return to the welcome screen without deleting session history |
+| `/help` | Show available commands |
+| `/quit` or `Ctrl+Q` | Exit |
+
+The greeting uses the operating-system username; set `YOLO_DISPLAY_NAME` to
+customize it. Model, path, execution mode, and activity reflect the current
+session. The terminal host controls its font and window decorations.
 
 ### Discord Gateway
 

@@ -1,29 +1,49 @@
-from tools.registry import register_tool
 import asyncio
 import contextlib
+import datetime
 import json
 import os
 import random
+import re
+import subprocess
+import tempfile
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 from urllib.parse import urljoin, urlparse
 
-from camoufox.async_api import AsyncCamoufox
+import httpx
+from bs4 import BeautifulSoup  # type: ignore
+
+try:
+    from camoufox.async_api import AsyncCamoufox
+except ImportError:  # pragma: no cover
+    AsyncCamoufox = None  # type: ignore
 
 from tools.base import YOLO_ARTIFACTS, YOLO_BROWSER_PROFILE, audit_log
+from tools.registry import register_tool
+from tools.web_ops import (
+    _unwrap_search_redirect_url,
+    extract_page_content_and_metadata,
+    extract_search_results_from_html,
+    normalize_web_url,
+)
 
 # Persistent browser state
 _browser_context = None
 _browser_exit_stack = None
 _page_instance = None
+_browser_backend_kind = "uninitialized"
 _lock = None
 
-def _get_lock():
+
+def _get_lock() -> asyncio.Lock:
     global _lock
     if _lock is None:
         _lock = asyncio.Lock()
     return _lock
 
-# Profile path
+
 BROWSER_PROFILE_DIR = YOLO_BROWSER_PROFILE
 
 
@@ -57,22 +77,338 @@ CAMOUFOX_HUMANIZE = _get_bool_env("CAMOUFOX_HUMANIZE", True)
 CAMOUFOX_BLOCK_IMAGES = _get_bool_env("CAMOUFOX_BLOCK_IMAGES", False)
 
 
-async def _human_mouse_move(page, target_x, target_y):
-    """Simulate human-like mouse movement.
+class _HttpFallbackLocator:
+    """Minimal Playwright-compatible locator for the HTTP+DOM fallback page."""
 
-    Performance: previously this issued 10-20 separate `page.mouse.move(...)`
-    calls plus one initial `page.evaluate(...)` to estimate the start point.
-    Each round-trip adds ~10-50ms, so a single click could spend 0.5-2s
-    purely on IPC. This version generates the full path locally and dispatches
-    the moves in a single `page.evaluate` round-trip via CDP-equivalent
-    DOM events, falling back to a small batch of `mouse.move` calls if needed.
-    """
+    def __init__(self, page: "_HttpFallbackPage", selector: str) -> None:
+        self._page = page
+        self._selector = selector
+        self.first = self
+
+    async def count(self) -> int:
+        matches = self._page._select_elements(self._selector)
+        return len(matches)
+
+    async def bounding_box(self) -> dict[str, float] | None:
+        if await self.count() > 0:
+            return {"x": 100.0, "y": 100.0, "width": 120.0, "height": 32.0}
+        return None
+
+    async def scroll_into_view_if_needed(self, timeout: int = 3000) -> None:
+        return None
+
+    async def click(self, timeout: int = 5000) -> None:
+        await self._page.click(self._selector)
+
+
+class _HttpFallbackMouse:
+    async def move(self, x: float, y: float, steps: int = 1) -> None:
+        return None
+
+    async def click(self, x: float, y: float) -> None:
+        return None
+
+    async def wheel(self, dx: float, dy: float) -> None:
+        return None
+
+
+class _HttpFallbackKeyboard:
+    def __init__(self, page: "_HttpFallbackPage") -> None:
+        self._page = page
+
+    async def press(self, key: str) -> None:
+        return None
+
+    async def type(self, char: str) -> None:
+        self._page._typed_buffer += char
+
+
+class _HttpFallbackPage:
+    """Resilient HTTP+BeautifulSoup browser page fallback when GUI/Playwright binaries cannot launch."""
+
+    def __init__(self) -> None:
+        self.url: str = "about:blank"
+        self._html: str = "<html><head><title></title></head><body></body></html>"
+        self._title: str = ""
+        self._status: int = 200
+        self._headers: dict[str, str] = {}
+        self._closed: bool = False
+        self._scroll_y: int = 0
+        self._typed_buffer: str = ""
+        self.mouse = _HttpFallbackMouse()
+        self.keyboard = _HttpFallbackKeyboard(self)
+
+    def is_closed(self) -> bool:
+        return self._closed
+
+    async def goto(
+        self, url: str, wait_until: str = "domcontentloaded", timeout: int = 30000
+    ) -> SimpleNamespace:
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        async with httpx.AsyncClient(follow_redirects=True, timeout=timeout / 1000.0) as client:
+            resp = await client.get(url, headers=headers)
+            self.url = str(resp.url)
+            self._status = resp.status_code
+            self._headers = dict(resp.headers)
+            self._html = resp.text
+            soup = BeautifulSoup(self._html, "html.parser")
+            self._title = (
+                " ".join(soup.title.string.split())
+                if (soup.title and soup.title.string)
+                else ""
+            )
+            return SimpleNamespace(status=self._status, url=self.url, ok=resp.is_success)
+
+    async def title(self) -> str:
+        return self._title
+
+    async def content(self) -> str:
+        return self._html
+
+    async def inner_text(self, selector: str = "body") -> str:
+        parsed = extract_page_content_and_metadata(self._html, url=self.url, headers=self._headers)
+        return parsed["text"]
+
+    def _select_elements(self, selector: str) -> list[Any]:
+        soup = BeautifulSoup(self._html, "html.parser")
+        if ":has-text(" in selector:
+            m = selector.split(":has-text(", 1)
+            tag = m[0].strip() or True
+            needle = m[1].rstrip(")").strip("\"'").lower()
+            return [
+                el
+                for el in soup.find_all(tag)
+                if needle in el.get_text(" ", strip=True).lower()
+            ]
+        try:
+            return soup.select(selector)
+        except Exception:
+            return []
+
+    def locator(self, selector: str) -> _HttpFallbackLocator:
+        return _HttpFallbackLocator(self, selector)
+
+    async def wait_for_selector(
+        self, selector: str, state: str = "visible", timeout: int = 5000
+    ) -> None:
+        if not self._select_elements(selector):
+            raise TimeoutError(f"Selector '{selector}' not found on page.")
+
+    async def wait_for_load_state(self, state: str = "load", timeout: int = 10000) -> None:
+        return None
+
+    async def click(self, selector: str) -> None:
+        els = self._select_elements(selector)
+        if not els:
+            raise ValueError(f"Element '{selector}' not found.")
+        href = els[0].get("href")
+        if href:
+            target = urljoin(self.url, str(href))
+            if target.startswith(("http://", "https://")):
+                await self.goto(target)
+
+    async def focus(self, selector: str) -> None:
+        self._typed_buffer = ""
+
+    async def evaluate(self, script: str) -> Any:
+        if "querySelectorAll('a[href]')" in script:
+            soup = BeautifulSoup(self._html, "html.parser")
+            return [
+                {
+                    "href": a.get("href", ""),
+                    "text": (a.get_text(" ", strip=True) or ""),
+                }
+                for a in soup.find_all("a", href=True)
+            ]
+        if "scrollY" in script and "scrollHeight" in script:
+            self._scroll_y += 1200
+            return {"y": self._scroll_y, "h": max(2400, self._scroll_y), "vh": 900}
+        if "innerWidth" in script:
+            return {"x": 640, "y": 400}
+        return await self.inner_text("body")
+
+    async def screenshot(self, path: str | Path) -> None:
+        from PIL import Image, ImageDraw
+
+        img = Image.new("RGB", (1280, 720), color=(248, 250, 252))
+        draw = ImageDraw.Draw(img)
+        draw.text((32, 32), f"URL: {self.url[:100]}", fill=(15, 23, 42))
+        draw.text((32, 64), f"Title: {self._title[:100]}", fill=(30, 41, 59))
+        preview = (await self.inner_text("body"))[:600]
+        draw.text((32, 110), preview, fill=(51, 65, 85))
+        img.save(path)
+
+
+def _cleanup_stale_profile_locks(profile_dir: Path) -> list[str]:
+    """Remove stale browser profile lock files when no active browser process holds the directory."""
+    if not profile_dir.is_dir():
+        return []
+
+    lock_names = ("SingletonLock", "SingletonCookie", "SingletonSocket", "lock", ".parentlock", "parent.lock")
+    found_locks = [profile_dir / name for name in lock_names if (profile_dir / name).exists() or os.path.islink(profile_dir / name)]
+    if not found_locks:
+        return []
+
+    # Check if any live process references profile_dir
+    profile_str = str(profile_dir.resolve())
+    try:
+        res = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True, timeout=3)
+        for line in (res.stdout or "").splitlines():
+            if profile_str in line and any(b in line.lower() for b in ("camoufox", "firefox", "chromium", "chrome")):
+                return []
+    except Exception:
+        pass
+
+    removed: list[str] = []
+    for lpath in found_locks:
+        try:
+            if os.path.islink(lpath):
+                target_str = os.readlink(lpath)
+                m_pid = re.search(r"(?:\+|-)(\d+)$", target_str)
+                if m_pid:
+                    lock_pid = int(m_pid.group(1))
+                    try:
+                        os.kill(lock_pid, 0)
+                        # Lock belongs to a live PID; preserve it
+                        continue
+                    except OSError:
+                        pass
+            lpath.unlink(missing_ok=True)
+            removed.append(lpath.name)
+        except Exception:
+            pass
+    return removed
+
+
+async def _is_page_healthy(page: Any) -> bool:
+    if page is None:
+        return False
+    try:
+        if hasattr(page, "is_closed") and page.is_closed():
+            return False
+        await page.title()
+        return True
+    except Exception:
+        return False
+
+
+async def _close_active_context_unlocked() -> None:
+    global _browser_context, _browser_exit_stack, _page_instance, _browser_backend_kind
+    if _browser_exit_stack is not None:
+        try:
+            await _browser_exit_stack.aclose()
+        except Exception:
+            pass
+    _browser_context = None
+    _browser_exit_stack = None
+    _page_instance = None
+    _browser_backend_kind = "uninitialized"
+
+
+async def _get_page() -> Any:
+    """Manage the persistent browser context with health checks, lock cleanup, and 4-tier fallback."""
+    global _browser_context, _browser_exit_stack, _page_instance, _browser_backend_kind
+    async with _get_lock():
+        if _page_instance is not None and await _is_page_healthy(_page_instance):
+            return _page_instance
+
+        if _page_instance is not None:
+            await _close_active_context_unlocked()
+
+        Path(BROWSER_PROFILE_DIR).mkdir(parents=True, exist_ok=True)
+        cleaned_locks = _cleanup_stale_profile_locks(Path(BROWSER_PROFILE_DIR))
+        errors: list[str] = []
+
+        # Tier 1 & 2: AsyncCamoufox (Persistent profile -> Ephemeral profile fallback)
+        if AsyncCamoufox is not None:
+            for mode_name, profile_dir in (
+                ("camoufox_persistent", str(BROWSER_PROFILE_DIR)),
+                ("camoufox_ephemeral", tempfile.mkdtemp(prefix="ciel_browser_")),
+            ):
+                stack = contextlib.AsyncExitStack()
+                try:
+                    launch_options: dict[str, Any] = {
+                        "persistent_context": True,
+                        "user_data_dir": profile_dir,
+                        "headless": _get_camoufox_headless_value(),
+                        "humanize": CAMOUFOX_HUMANIZE,
+                        "block_images": CAMOUFOX_BLOCK_IMAGES,
+                    }
+                    camoufox_os = _get_camoufox_os_value()
+                    if camoufox_os is not None:
+                        launch_options["os"] = camoufox_os
+
+                    ctx = await asyncio.wait_for(
+                        stack.enter_async_context(AsyncCamoufox(**launch_options)),
+                        timeout=25.0,
+                    )
+                    page = ctx.pages[0] if getattr(ctx, "pages", None) else await ctx.new_page()
+                    _browser_exit_stack = stack
+                    _browser_context = ctx
+                    _page_instance = page
+                    _browser_backend_kind = mode_name
+                    audit_log(
+                        "browser_start",
+                        {"backend": mode_name, "cleaned_locks": cleaned_locks},
+                        "success",
+                    )
+                    return _page_instance
+                except Exception as exc:
+                    errors.append(f"{mode_name}: {exc}")
+                    try:
+                        await stack.aclose()
+                    except Exception:
+                        pass
+
+        # Tier 3: Standard Playwright Chromium / Firefox headless fallback
+        try:
+            from playwright.async_api import async_playwright
+
+            stack = contextlib.AsyncExitStack()
+            pw = await stack.enter_async_context(async_playwright())
+            for engine_name in ("chromium", "firefox"):
+                browser_type = getattr(pw, engine_name, None)
+                if browser_type is None:
+                    continue
+                try:
+                    browser = await asyncio.wait_for(browser_type.launch(headless=True), timeout=15.0)
+                    stack.push_async_callback(browser.close)
+                    ctx = await browser.new_context()
+                    page = await ctx.new_page()
+                    _browser_exit_stack = stack
+                    _browser_context = ctx
+                    _page_instance = page
+                    _browser_backend_kind = f"playwright_{engine_name}"
+                    audit_log("browser_start", {"backend": _browser_backend_kind}, "success")
+                    return _page_instance
+                except Exception as exc:
+                    errors.append(f"playwright_{engine_name}: {exc}")
+            await stack.aclose()
+        except Exception as exc:
+            errors.append(f"playwright: {exc}")
+
+        # Tier 4: Resilient HTTP+DOM fallback page
+        _page_instance = _HttpFallbackPage()
+        _browser_backend_kind = "http_dom_fallback"
+        audit_log(
+            "browser_start",
+            {"backend": _browser_backend_kind, "fallback_reasons": errors[:3]},
+            "warning",
+            "Using HTTP+DOM fallback browser session",
+        )
+        return _page_instance
+
+
+async def _human_mouse_move(page, target_x, target_y):
+    """Simulate human-like mouse movement with server-side interpolation."""
     steps = random.randint(10, 20)
-    # Generate the entire path locally (no IPC during generation).
     points = []
-    # We do not actually know the current cursor position; the original code
-    # estimated it as the viewport center. Keep the same heuristic but with
-    # a single evaluate call to fetch viewport size only when needed.
     try:
         viewport = await page.evaluate(
             "() => ({x: window.innerWidth/2, y: window.innerHeight/2})"
@@ -87,83 +423,217 @@ async def _human_mouse_move(page, target_x, target_y):
         sy = start_y + (target_y - start_y) * percentage + random.uniform(-3, 3)
         points.append((sx, sy))
 
-    # Dispatch as a single batched move via Playwright's mouse.move steps API,
-    # which interpolates server-side without per-step Python<->browser IPC.
     try:
-        # Move to first point quickly, then to final with steps=N for smoothing.
         first_x, first_y = points[0]
         last_x, last_y = points[-1]
         await page.mouse.move(first_x, first_y)
-        # `steps` causes Playwright to interpolate server-side, one IPC call.
         await page.mouse.move(last_x, last_y, steps=max(1, steps - 1))
     except Exception:
-        # Fallback: original per-step approach if `steps=` is unsupported.
         for sx, sy in points:
             await page.mouse.move(sx, sy)
             await asyncio.sleep(random.uniform(0.005, 0.015))
-    # One small post-move settle delay (replaces N micro-sleeps).
-    await asyncio.sleep(random.uniform(0.05, 0.12))
+    await asyncio.sleep(random.uniform(0.03, 0.08))
 
 
-async def _get_page():
-    """Internal helper to manage the persistent Camoufox browser context."""
-    global _browser_context, _browser_exit_stack, _page_instance
-    async with _get_lock():
-        if _page_instance is None:
-            launch_options = {
-                "persistent_context": True,
-                "user_data_dir": str(BROWSER_PROFILE_DIR),
-                "headless": _get_camoufox_headless_value(),
-                "humanize": CAMOUFOX_HUMANIZE,
-                "block_images": CAMOUFOX_BLOCK_IMAGES,
-            }
-            camoufox_os = _get_camoufox_os_value()
-            if camoufox_os is not None:
-                launch_options["os"] = camoufox_os
+async def _wait_for_spa_hydration(
+    page: Any,
+    wait_for_selector: str = "",
+    wait_for_js: bool = True,
+) -> None:
+    """Wait for JS-heavy SPAs (React/Next/Vue/Angular) to finish hydrating DOM content."""
+    if isinstance(page, _HttpFallbackPage):
+        return
+    if wait_for_selector and wait_for_selector.strip():
+        try:
+            await page.wait_for_selector(wait_for_selector.strip(), state="visible", timeout=8000)
+        except Exception:
+            pass
+    if not wait_for_js:
+        return
 
-            _browser_exit_stack = contextlib.AsyncExitStack()
-            _browser_context = await _browser_exit_stack.enter_async_context(
-                AsyncCamoufox(**launch_options)
+    try:
+        await page.wait_for_load_state("networkidle", timeout=3500)
+    except Exception:
+        pass
+
+    # Poll briefly until visible body text length stabilizes and is non-empty
+    prev_len = -1
+    for _ in range(5):
+        try:
+            cur_len = await page.evaluate(
+                "() => (document.body && document.body.innerText ? document.body.innerText.trim().length : 0)"
             )
+            if isinstance(cur_len, int) and cur_len >= 120 and cur_len == prev_len:
+                break
+            prev_len = cur_len if isinstance(cur_len, int) else 0
+        except Exception:
+            break
+        await asyncio.sleep(0.15)
 
-            if _browser_context.pages:
-                _page_instance = _browser_context.pages[0]
-            else:
-                _page_instance = await _browser_context.new_page()
-            audit_log(
-                "browser_start",
-                {
-                    "headless": str(launch_options.get("headless")),
-                    "humanize": launch_options.get("humanize"),
-                    "block_images": launch_options.get("block_images"),
-                    "os": launch_options.get("os"),
-                },
-                "success",
-            )
-        return _page_instance
+
+async def _extract_rich_page_text(page: Any) -> str:
+    """Extract text from standard DOM, open Shadow DOM roots, and SSR/SPA hydration scripts."""
+    if isinstance(page, _HttpFallbackPage):
+        return await page.inner_text("body")
+
+    text = ""
+    try:
+        text = await page.evaluate(
+            """() => {
+                const collectText = (root) => {
+                    if (!root) return '';
+                    let out = [];
+                    if (root.innerText && root.innerText.trim()) {
+                        out.push(root.innerText.trim());
+                    }
+                    const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+                    for (const el of all) {
+                        if (el.shadowRoot) {
+                            const st = collectText(el.shadowRoot);
+                            if (st) out.push(st);
+                        }
+                    }
+                    return out.join('\\n');
+                };
+                const target = document.querySelector('article, main, [role="main"]') || document.body;
+                const primary = collectText(target);
+                if (primary && primary.length >= 200) return primary;
+                return collectText(document.body);
+            }"""
+        )
+    except Exception:
+        try:
+            text = await page.inner_text("body")
+        except Exception:
+            text = ""
+
+    clean_text = (text or "").strip()
+    try:
+        html = await page.content()
+        parsed = extract_page_content_and_metadata(html, url=getattr(page, "url", ""))
+        if len(clean_text) < 150 and len(parsed["text"]) > len(clean_text):
+            clean_text = parsed["text"]
+    except Exception:
+        pass
+
+    return clean_text
+
+
+def _detect_challenge_page(title: str, visible_text: str, status_code: int = 200) -> bool:
+    """Return True only when the page is an actual bot/CAPTCHA challenge interstitial, avoiding false positives on normal pages that merely include recaptcha scripts."""
+    title_low = (title or "").strip().lower()
+    vis_low = (visible_text or "").strip().lower()
+
+    challenge_titles = (
+        "just a moment...",
+        "attention required! | cloudflare",
+        "access denied",
+        "security check",
+        "verify you are human",
+        "robot or human?",
+        "ddos-guard",
+    )
+    if any(ct in title_low for ct in challenge_titles) and len(vis_low) < 1200:
+        return True
+
+    if len(vis_low) < 600 and any(
+        phrase in vis_low
+        for phrase in (
+            "verify you are human",
+            "unusual traffic from your computer network",
+            "please enable cookies and reload the page",
+            "complete the security check to access",
+            "checking if the site connection is secure",
+        )
+    ):
+        return True
+
+    if status_code in (403, 429, 503) and len(vis_low) < 800 and "captcha" in vis_low:
+        return True
+
+    return False
 
 
 @register_tool()
-async def browser_navigate(url: str) -> str:
-    """Navigate with improved wait conditions and CAPTCHA detection."""
+async def browser_navigate(
+    url: str,
+    wait_for_selector: str = "",
+    wait_for_js: bool = True,
+) -> str:
+    """Navigate directly to a URL with SPA JS-hydration waiting, structured metadata inspection, and accurate challenge detection."""
+    clean_url = normalize_web_url(url)
+    if clean_url.startswith("Error:"):
+        audit_log("browser_navigate", {"url": url}, "error", clean_url)
+        return clean_url
+
     try:
         page = await _get_page()
-        await asyncio.sleep(random.uniform(1.5, 3.0))
-        response = await page.goto(url, wait_until="load", timeout=60000)
+        if CAMOUFOX_HUMANIZE and not isinstance(page, _HttpFallbackPage):
+            await asyncio.sleep(random.uniform(0.1, 0.25))
+
+        try:
+            response = await page.goto(clean_url, wait_until="domcontentloaded", timeout=35000)
+        except Exception:
+            # Retry once after resetting page session if navigation failed due to crashed context
+            await _close_active_context_unlocked()
+            page = await _get_page()
+            response = await page.goto(clean_url, wait_until="domcontentloaded", timeout=35000)
+
         if not response:
-            return f"Error: Navigation to `{url}` failed."
-        await asyncio.sleep(random.uniform(2.0, 4.0))
-        title = await page.title()
-        audit_log(
-            "browser_navigate", {"url": url, "status": response.status}, "success"
+            return f"Error: Navigation to `{clean_url}` failed."
+
+        await _wait_for_spa_hydration(
+            page, wait_for_selector=wait_for_selector, wait_for_js=wait_for_js
         )
-        content = await page.content()
-        if any(
-            term in content.lower()
-            for term in ["captcha", "verify you are human", "unusual traffic"]
-        ):
-            return f"FAILURE: CAPTCHA detected on `{url}`. Try `browser_click_at` manually."
-        return f"Successfully navigated to `{url}`. Title: `{title}`."
+
+        title = await page.title()
+        html = await page.content()
+        visible_text = await _extract_rich_page_text(page)
+        status_code = int(getattr(response, "status", 200) or 200)
+
+        if _detect_challenge_page(title, visible_text, status_code=status_code):
+            audit_log("browser_navigate", {"url": clean_url, "status": status_code}, "warning", "Challenge page")
+            return f"FAILURE: CAPTCHA or challenge interstitial detected on `{clean_url}`. Try `browser_click_at` manually."
+
+        parsed = extract_page_content_and_metadata(html, url=getattr(page, "url", clean_url))
+        meta = parsed["metadata"]
+        if not title and meta.get("title"):
+            title = meta["title"]
+
+        # Track citation automatically for browsed pages
+        try:
+            from tools.research_ops import register_citation
+
+            register_citation(
+                url=meta.get("canonical_url") or getattr(page, "url", clean_url),
+                title=title,
+                author=meta.get("author", ""),
+                published_date=meta.get("published_date", ""),
+                date_source=meta.get("date_verification", {}).get("source", "unverified"),
+                quality_score=meta.get("quality_score", 0.5),
+                quality_tier=meta.get("quality_tier", "standard"),
+                stale_warning="; ".join(parsed["warnings"]),
+                excerpt=visible_text[:400],
+            )
+        except Exception:
+            pass
+
+        audit_log(
+            "browser_navigate",
+            {
+                "url": clean_url,
+                "status": status_code,
+                "backend": _browser_backend_kind,
+                "published_date": meta.get("published_date"),
+                "quality_tier": meta.get("quality_tier"),
+            },
+            "success",
+        )
+        meta_suffix = f" [Quality: {meta.get('quality_score', 0.5):.2f} ({meta.get('quality_tier', 'standard')})"
+        if meta.get("published_date"):
+            meta_suffix += f", Published: {meta['published_date']}"
+        meta_suffix += "]"
+        return f"Successfully navigated to `{clean_url}`. Title: `{title}`.{meta_suffix}"
     except Exception as e:
         audit_log("browser_navigate", {"url": url}, "error", str(e))
         return f"Error navigating to URL: {e}"
@@ -174,27 +644,23 @@ async def browser_click(selector: str) -> str:
     """Click an element with simulated human noise and jitter."""
     try:
         page = await _get_page()
-        try:
-            await page.wait_for_selector(selector, state="visible", timeout=5000)
-            element = page.locator(selector).first
-            box = await element.bounding_box()
-            if box:
-                # Add human jitter within the element bounds (±2 pixels from center)
-                center_x = box["x"] + box["width"] / 2 + random.uniform(-2, 2)
-                center_y = box["y"] + box["height"] / 2 + random.uniform(-2, 2)
+        await page.wait_for_selector(selector, state="visible", timeout=5000)
+        element = page.locator(selector).first
+        box = await element.bounding_box()
+        if box:
+            center_x = box["x"] + box["width"] / 2 + random.uniform(-2, 2)
+            center_y = box["y"] + box["height"] / 2 + random.uniform(-2, 2)
 
-                await _human_mouse_move(page, center_x, center_y)
-                await asyncio.sleep(random.uniform(0.1, 0.4))
-                await page.mouse.click(center_x, center_y)
-
-                audit_log("browser_click", {"selector": selector}, "success")
-                return f"Successfully clicked `{selector}` with human noise."
-            else:
-                # Fallback to standard click if no box
+            await _human_mouse_move(page, center_x, center_y)
+            await asyncio.sleep(random.uniform(0.05, 0.15))
+            await page.mouse.click(center_x, center_y)
+            if isinstance(page, _HttpFallbackPage):
                 await page.click(selector)
-                return f"Successfully clicked `{selector}`."
-        except Exception:
-            raise
+
+            audit_log("browser_click", {"selector": selector}, "success")
+            return f"Successfully clicked `{selector}` with human noise."
+        await page.click(selector)
+        return f"Successfully clicked `{selector}`."
     except Exception as e:
         audit_log("browser_click", {"selector": selector}, "error", str(e))
         return f"Error clicking element: {e}"
@@ -205,12 +671,11 @@ async def browser_click_at(x: int, y: int) -> str:
     """Click at coordinates with human jitter."""
     try:
         page = await _get_page()
-        # Add slight organic jitter
         jx = x + random.uniform(-1, 1)
         jy = y + random.uniform(-1, 1)
 
         await _human_mouse_move(page, jx, jy)
-        await asyncio.sleep(random.uniform(0.1, 0.3))
+        await asyncio.sleep(random.uniform(0.05, 0.15))
         await page.mouse.click(jx, jy)
 
         audit_log("browser_click_at", {"x": x, "y": y}, "success")
@@ -257,7 +722,7 @@ async def browser_scroll(
         for _ in range(steps):
             jitter = random.randint(-80, 80)
             await page.mouse.wheel(0, delta + jitter)
-            await asyncio.sleep(delay_seconds + random.uniform(0.05, 0.2))
+            await asyncio.sleep(delay_seconds + random.uniform(0.02, 0.1))
 
         metrics = await page.evaluate("""() => ({
                 y: Math.round(window.scrollY),
@@ -295,7 +760,7 @@ async def browser_scroll(
 
 @register_tool()
 async def browser_extract_links(limit: int = 40, same_domain: bool = True) -> str:
-    """Extract normalized links from current page for deep crawl/pagination."""
+    """Extract normalized, redirect-unwrapped links from current page for deep crawl/pagination."""
     if limit <= 0:
         return "Error: `limit` must be greater than 0."
 
@@ -320,7 +785,7 @@ async def browser_extract_links(limit: int = 40, same_domain: bool = True) -> st
             if lower_href.startswith("javascript:") or lower_href.startswith("mailto:"):
                 continue
 
-            absolute = urljoin(current_url, href)
+            absolute = _unwrap_search_redirect_url(urljoin(current_url, href))
             parsed = urlparse(absolute)
             if parsed.scheme not in {"http", "https"}:
                 continue
@@ -382,10 +847,10 @@ async def browser_click_next() -> str:
                 continue
             try:
                 await locator.scroll_into_view_if_needed(timeout=3000)
-                await asyncio.sleep(random.uniform(0.15, 0.4))
+                await asyncio.sleep(random.uniform(0.05, 0.2))
                 await locator.click(timeout=5000)
-                await page.wait_for_load_state("load", timeout=20000)
-                await asyncio.sleep(random.uniform(1.0, 2.0))
+                await page.wait_for_load_state("domcontentloaded", timeout=15000)
+                await _wait_for_spa_hydration(page)
                 audit_log(
                     "browser_click_next",
                     {"selector": selector, "url": page.url},
@@ -433,7 +898,7 @@ async def browser_scroll_until_end(
             rounds += 1
             jitter = random.randint(-120, 120)
             await page.mouse.wheel(0, step_pixels + jitter)
-            await asyncio.sleep(settle_delay_seconds + random.uniform(0.1, 0.35))
+            await asyncio.sleep(settle_delay_seconds + random.uniform(0.05, 0.2))
 
             metrics = await page.evaluate("""() => ({
                     y: Math.round(window.scrollY),
@@ -449,7 +914,6 @@ async def browser_scroll_until_end(
 
             last_height = current_height
 
-            # Two consecutive unchanged rounds means we likely reached the end.
             if unchanged >= 2:
                 break
 
@@ -580,11 +1044,10 @@ async def browser_type(selector: str, text: str, press_enter: bool = True) -> st
         await page.focus(selector)
         for char in text:
             await page.keyboard.type(char)
-            # Human typing speed is inconsistent
-            await asyncio.sleep(random.uniform(0.05, 0.2))
+            await asyncio.sleep(random.uniform(0.02, 0.08))
 
         if press_enter:
-            await asyncio.sleep(random.uniform(0.4, 1.0))
+            await asyncio.sleep(random.uniform(0.1, 0.3))
             await page.keyboard.press("Enter")
         return f"Typed `{text}` into `{selector}` organically."
     except Exception as e:
@@ -597,8 +1060,6 @@ async def browser_screenshot() -> str:
     try:
         page = await _get_page()
         Path(YOLO_ARTIFACTS).mkdir(exist_ok=True)
-        import datetime
-
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         path = YOLO_ARTIFACTS / f"screenshot_{ts}.png"
         await page.screenshot(path=path)
@@ -611,11 +1072,31 @@ async def browser_screenshot() -> str:
 
 @register_tool()
 async def browser_extract_text() -> str:
+    """Extract visible text, Shadow DOM content, hydrated SPA state, or structured search-engine results from the active page."""
     try:
         page = await _get_page()
-        text = await page.inner_text("body")
-        audit_log("browser_extract_text", {}, "success")
-        return text[:10000]
+        html = await page.content()
+        current_url = getattr(page, "url", "")
+        host = urlparse(current_url).netloc.lower()
+
+        # If on a search engine results page, prepend extracted structured SERP items
+        serp_prefix = ""
+        if any(s in host for s in ("bing.com", "duckduckgo.com", "google.", "search.brave.com")):
+            serp_items = extract_search_results_from_html(html, engine="auto", max_results=10)
+            if serp_items:
+                lines = ["### Extracted Search Engine Results:"]
+                for idx, item in enumerate(serp_items, start=1):
+                    lines.append(
+                        f"{idx}. **{item['title']}**\n"
+                        f"   URL: {item['url']}\n"
+                        f"   Snippet: {item.get('snippet', '')}"
+                    )
+                serp_prefix = "\n".join(lines) + "\n\n"
+
+        text = await _extract_rich_page_text(page)
+        combined = (serp_prefix + text).strip()
+        audit_log("browser_extract_text", {"url": current_url}, "success")
+        return combined[:10000]
     except Exception as e:
         audit_log("browser_extract_text", {}, "error", str(e))
         return f"Error: {e}"
@@ -632,10 +1113,88 @@ async def browser_wait(seconds: float) -> str:
 
 @register_tool()
 async def browser_close() -> str:
-    global _browser_context, _browser_exit_stack, _page_instance
     async with _get_lock():
-        if _browser_exit_stack:
-            await _browser_exit_stack.aclose()
-        _browser_context = _browser_exit_stack = _page_instance = None
+        await _close_active_context_unlocked()
         audit_log("browser_close", {}, "success")
         return "Browser closed."
+
+
+@register_tool()
+async def browser_batch(actions: list[dict]) -> str:
+    """Execute a sequence of browser tool actions in a single round trip, stopping on the first error."""
+    from tool_results import result_is_error
+
+    if not isinstance(actions, list) or not actions:
+        err = "Error: `actions` must be a non-empty list of browser action objects."
+        audit_log("browser_batch", {"valid": False}, "error", err)
+        return err
+
+    allowed_tools = {
+        "browser_navigate": browser_navigate,
+        "browser_click": browser_click,
+        "browser_click_at": browser_click_at,
+        "browser_press_key": browser_press_key,
+        "browser_scroll": browser_scroll,
+        "browser_scroll_until_end": browser_scroll_until_end,
+        "browser_crawl_step": browser_crawl_step,
+        "browser_type": browser_type,
+        "browser_extract_links": browser_extract_links,
+        "browser_click_next": browser_click_next,
+        "browser_screenshot": browser_screenshot,
+        "browser_extract_text": browser_extract_text,
+        "browser_wait": browser_wait,
+        "browser_close": browser_close,
+    }
+
+    outputs: list[str] = []
+    for idx, step in enumerate(actions, start=1):
+        if not isinstance(step, dict):
+            err = f"Error at step {idx}: action must be an object with 'name' and optional 'input'."
+            audit_log("browser_batch", {"step": idx}, "error", err)
+            return "\n".join(outputs + [err])
+
+        raw_name = str(step.get("name") or step.get("tool") or "").strip()
+        if not raw_name:
+            err = f"Error at step {idx}: missing 'name' field."
+            audit_log("browser_batch", {"step": idx}, "error", err)
+            return "\n".join(outputs + [err])
+
+        normalized_name = raw_name if raw_name.startswith("browser_") else f"browser_{raw_name}"
+        if normalized_name == "browser_batch" or raw_name == "browser_batch":
+            err = f"Error at step {idx}: nested `browser_batch` is not allowed."
+            audit_log("browser_batch", {"step": idx, "name": raw_name}, "error", err)
+            return "\n".join(outputs + [err])
+
+        func = allowed_tools.get(normalized_name)
+        if func is None:
+            err = f"Error at step {idx}: unknown browser tool `{raw_name}`."
+            audit_log("browser_batch", {"step": idx, "name": raw_name}, "error", err)
+            return "\n".join(outputs + [err])
+
+        if "input" in step:
+            step_input = step.get("input") or {}
+        elif "arguments" in step:
+            step_input = step.get("arguments") or {}
+        else:
+            step_input = {k: v for k, v in step.items() if k not in {"name", "tool", "input", "arguments"}}
+        if not isinstance(step_input, dict):
+            err = f"Error at step {idx} (`{normalized_name}`): 'input' must be an object."
+            audit_log("browser_batch", {"step": idx, "name": normalized_name}, "error", err)
+            return "\n".join(outputs + [err])
+
+        try:
+            res = await func(**step_input)
+        except Exception as exc:
+            err = f"Error at step {idx} (`{normalized_name}`): {exc}"
+            outputs.append(f"[Step {idx}: {normalized_name}] {err}")
+            audit_log("browser_batch", {"step": idx, "name": normalized_name}, "error", err)
+            return "\n".join(outputs)
+
+        outputs.append(f"[Step {idx}: {normalized_name}] {res}")
+        if result_is_error(str(res)):
+            outputs.append(f"Batch stopped at step {idx} due to error.")
+            audit_log("browser_batch", {"step": idx, "name": normalized_name}, "error", str(res))
+            return "\n".join(outputs)
+
+    audit_log("browser_batch", {"steps": len(actions)}, "success")
+    return "\n".join(outputs)

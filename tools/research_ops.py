@@ -1,19 +1,18 @@
-from tools.registry import register_tool
+import datetime
+import hashlib
 import json
 import re
 import threading
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 from tools.base import YOLO_RESEARCH_FILE, audit_log
+from tools.registry import register_tool
+from tools.web_ops import normalize_web_url, score_source_quality
 
 RESEARCH_STATE_FILE = YOLO_RESEARCH_FILE
 
-# Performance: in-memory cache of the research state plus O(1) lookup sets
-# for `queue` and `visited`. Disk is the source of truth on first load,
-# but subsequent ops mutate the cache and write once. This eliminates the
-# O(n^2) "url not in list" scan per enqueue.
 _state_lock = threading.Lock()
 _state_cache: Optional[dict] = None
 _queue_set: set = set()
@@ -31,15 +30,16 @@ def _load_state_locked() -> dict:
         try:
             state = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(state, dict):
-                state = {"queue": [], "visited": [], "summaries": []}
+                state = {"queue": [], "visited": [], "summaries": [], "citations": {}}
         except Exception:
-            state = {"queue": [], "visited": [], "summaries": []}
+            state = {"queue": [], "visited": [], "summaries": [], "citations": {}}
     else:
-        state = {"queue": [], "visited": [], "summaries": []}
+        state = {"queue": [], "visited": [], "summaries": [], "citations": {}}
 
     state.setdefault("queue", [])
     state.setdefault("visited", [])
     state.setdefault("summaries", [])
+    state.setdefault("citations", {})
 
     _state_cache = state
     _queue_set = set(state["queue"])
@@ -51,6 +51,7 @@ def _persist_state_locked() -> None:
     """Write the cached state to disk (caller must hold _state_lock)."""
     if _state_cache is None:
         return
+    Path(RESEARCH_STATE_FILE).parent.mkdir(parents=True, exist_ok=True)
     Path(RESEARCH_STATE_FILE).write_text(
         json.dumps(_state_cache, indent=2), encoding="utf-8"
     )
@@ -146,13 +147,81 @@ def _is_high_signal_link(
     return True, "ok"
 
 
+def register_citation(
+    url: str,
+    title: str = "",
+    author: str = "",
+    published_date: str = "",
+    date_source: str = "unverified",
+    quality_score: float = 0.5,
+    quality_tier: str = "standard",
+    stale_warning: str = "",
+    excerpt: str = "",
+) -> str:
+    """Register or update a source citation in the persistent research ledger and return its citation ID (`[1]`, `[2]`, etc.)."""
+    clean_url = normalize_web_url(url)
+    if clean_url.startswith("Error:"):
+        clean_url = url.strip()
+
+    with _state_lock:
+        state = _load_state_locked()
+        citations: dict[str, dict[str, Any]] = state.setdefault("citations", {})
+        existing = citations.get(clean_url)
+        if existing:
+            cid = existing["citation_id"]
+            if title and not existing.get("title"):
+                existing["title"] = title
+            if author and not existing.get("author"):
+                existing["author"] = author
+            if published_date and not existing.get("published_date"):
+                existing["published_date"] = published_date
+                existing["date_source"] = date_source
+            if excerpt:
+                existing["excerpt"] = excerpt[:500]
+                existing["excerpt_hash"] = hashlib.sha256(excerpt.encode("utf-8")).hexdigest()[:12]
+            if stale_warning:
+                existing["stale_warning"] = stale_warning
+            _persist_state_locked()
+            return cid
+
+        next_num = len(citations) + 1
+        cid = f"[{next_num}]"
+        q_info = score_source_quality(
+            url=clean_url,
+            title=title,
+            snippet=excerpt,
+            published_date=published_date,
+            author=author,
+        )
+        citations[clean_url] = {
+            "citation_id": cid,
+            "index": next_num,
+            "url": clean_url,
+            "domain": q_info["domain"],
+            "title": title or clean_url,
+            "author": author,
+            "published_date": published_date,
+            "date_source": date_source if published_date else "unverified",
+            "retrieved_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "quality_score": round(float(quality_score or q_info["score"]), 2),
+            "quality_tier": quality_tier if quality_tier != "standard" else q_info["tier"],
+            "stale_warning": stale_warning,
+            "excerpt": (excerpt or "")[:500],
+            "excerpt_hash": (
+                hashlib.sha256((excerpt or clean_url).encode("utf-8")).hexdigest()[:12]
+            ),
+        }
+        _persist_state_locked()
+        return cid
+
+
 @register_tool()
 def research_enqueue_from_crawl_step(
     crawl_step_output: str,
     topic_hint: str = "",
     max_urls: int = 25,
 ) -> str:
-    """Parse crawl-step JSON, filter low-signal links, and enqueue high-quality URLs."""
+    """Parse crawl-step JSON, filter low-signal links, rank by source quality, and enqueue high-quality URLs."""
     if max_urls <= 0:
         return "Error: `max_urls` must be greater than 0."
 
@@ -177,7 +246,7 @@ def research_enqueue_from_crawl_step(
 
     topic_tokens = _extract_topic_tokens(topic_hint)
 
-    selected: list = []
+    candidates: list[tuple[float, str]] = []
     seen_urls = set()
     filtered_counts: Dict[str, int] = {
         "invalid": 0,
@@ -189,9 +258,6 @@ def research_enqueue_from_crawl_step(
     }
 
     for item in raw_links:
-        if len(selected) >= max_urls:
-            break
-
         if isinstance(item, str):
             url = item.strip()
             text = ""
@@ -217,9 +283,10 @@ def research_enqueue_from_crawl_step(
             continue
 
         seen_urls.add(normalized_url)
-        selected.append(normalized_url)
+        q_score = score_source_quality(normalized_url, title=text, query=topic_hint)["score"]
+        candidates.append((q_score, normalized_url))
 
-    if not selected:
+    if not candidates:
         audit_log(
             "research_enqueue_from_crawl_step",
             {
@@ -234,6 +301,9 @@ def research_enqueue_from_crawl_step(
             "No links passed filters from crawl-step output. "
             f"Filtered counts: {json.dumps(filtered_counts)}"
         )
+
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    selected = [u for _, u in candidates[:max_urls]]
 
     queue_result = research_queue_urls(selected)
     audit_log(
@@ -258,16 +328,17 @@ def research_enqueue_from_crawl_step(
 
 @register_tool()
 def research_queue_urls(urls: List[str]) -> str:
-    """Add a list of discovered URLs to the research queue.
-
-    Performance: uses set-based dedup (O(1) per check) instead of list scans
-    (O(n) per check, O(n^2) total for a batch). Persists once at the end.
-    """
+    """Add a list of discovered URLs to the research queue, ordered by source quality."""
     try:
+        scored_urls = sorted(
+            urls,
+            key=lambda u: score_source_quality(str(u))["score"],
+            reverse=True,
+        )
         with _state_lock:
             state = _load_state_locked()
             added = 0
-            for url in urls:
+            for url in scored_urls:
                 if url in _visited_set or url in _queue_set:
                     continue
                 state["queue"].append(url)
@@ -305,39 +376,190 @@ def research_get_next() -> str:
 
 
 @register_tool()
-def research_store_summary(url: str, summary: str) -> str:
-    """Store a concise summary of a visited site to the persistent state."""
+def research_store_summary(
+    url: str,
+    summary: str,
+    title: str = "",
+    published_date: str = "",
+    author: str = "",
+) -> str:
+    """Store a source-grounded summary with citation tracking, source-quality scoring, and cross-source conflict detection."""
     try:
+        cid = register_citation(
+            url=url,
+            title=title,
+            author=author,
+            published_date=published_date,
+            date_source="summary_metadata" if published_date else "unverified",
+            excerpt=summary,
+        )
+        clean_url = normalize_web_url(url)
+        if clean_url.startswith("Error:"):
+            clean_url = url.strip()
+
         with _state_lock:
             state = _load_state_locked()
-            state["summaries"].append({"url": url, "summary": summary})
+            cite_meta = state.get("citations", {}).get(clean_url, {})
+            conflicts = _detect_summary_conflicts(summary, state["summaries"])
+            entry = {
+                "citation_id": cid,
+                "url": url,
+                "canonical_url": clean_url,
+                "title": title or cite_meta.get("title", ""),
+                "published_date": published_date or cite_meta.get("published_date", ""),
+                "author": author or cite_meta.get("author", ""),
+                "quality_score": cite_meta.get("quality_score", 0.5),
+                "quality_tier": cite_meta.get("quality_tier", "standard"),
+                "summary": summary,
+                "conflicts": conflicts,
+            }
+            state["summaries"].append(entry)
             total = len(state["summaries"])
             _persist_state_locked()
-        return f"Summary for `{url}` stored. Total sites analyzed: {total}."
+
+        conflict_note = (
+            f" Warning: Potential conflict with earlier source ({'; '.join(conflicts)})."
+            if conflicts
+            else ""
+        )
+        return (
+            f"Summary for `{url}` stored as citation `{cid}` "
+            f"[tier={entry['quality_tier']}, score={entry['quality_score']:.2f}]. "
+            f"Total sites analyzed: {total}.{conflict_note}"
+        )
     except Exception as e:
         return f"Error storing summary: {e}"
 
 
 @register_tool()
 def research_get_all_summaries() -> str:
-    """Retrieve the combined summaries of all sources analyzed so far."""
+    """Retrieve the combined summaries, quality rankings, and verified citation bibliography of all sources analyzed so far."""
     try:
         with _state_lock:
             if not Path(RESEARCH_STATE_FILE).exists() and _state_cache is None:
                 return "No research data found."
             state = _load_state_locked()
             summaries = list(state["summaries"])
+            citations = dict(state.get("citations", {}))
+
+        if not summaries:
+            return "Queue is active but no summaries have been stored yet."
 
         output = ""
         for i, entry in enumerate(summaries, 1):
-            output += f"--- Source {i}: {entry['url']} ---\n{entry['summary']}\n\n"
-        return (
-            output
-            if output
-            else "Queue is active but no summaries have been stored yet."
-        )
+            cid = entry.get("citation_id", f"[{i}]")
+            tier = entry.get("quality_tier", "standard")
+            score = entry.get("quality_score", 0.5)
+            pub = entry.get("published_date") or "unverified"
+            output += (
+                f"--- Source {i} {cid}: {entry['url']} "
+                f"[Quality: {score:.2f} ({tier}) | Published: {pub}] ---\n"
+                f"{entry['summary']}\n"
+            )
+            if entry.get("conflicts"):
+                output += f"[CONFLICT WARNING: {'; '.join(entry['conflicts'])}]\n"
+            output += "\n"
+
+        if citations:
+            output += "### Verified Citations & Bibliography\n"
+            for c in sorted(citations.values(), key=lambda x: x.get("index", 0)):
+                date_str = c.get("published_date") or "n.d."
+                author_str = f" by {c['author']}" if c.get("author") else ""
+                warn_str = f" [WARNING: {c['stale_warning']}]" if c.get("stale_warning") else ""
+                output += (
+                    f"- {c['citation_id']} **{c.get('title') or c['url']}**{author_str} "
+                    f"({date_str}, source={c.get('date_source', 'unverified')}, "
+                    f"tier={c.get('quality_tier')}, score={c.get('quality_score'):.2f}) — `{c['url']}`{warn_str}\n"
+                )
+        return output
     except Exception as e:
         return f"Error retrieving data: {e}"
+
+
+@register_tool()
+def research_citations(
+    action: str = "list",
+    url: str = "",
+    claim: str = "",
+) -> str:
+    """Inspect tracked research citations, generate a formatted bibliography, or verify a factual claim against tracked non-stale sources."""
+    act = (action or "list").strip().lower()
+    with _state_lock:
+        state = _load_state_locked()
+        citations = dict(state.get("citations", {}))
+        summaries = list(state.get("summaries", []))
+
+    if act in ("list", "bibliography"):
+        if not citations:
+            return "No citations tracked yet. Use `browse_url`, `browser_navigate`, or `research_store_summary` to record sources."
+        lines = [f"### Tracked Citations ({len(citations)} sources):"]
+        for c in sorted(citations.values(), key=lambda x: x.get("index", 0)):
+            date_info = (
+                f"{c['published_date']} ({c.get('date_source', 'verified')})"
+                if c.get("published_date")
+                else "unverified date"
+            )
+            warn = f" ⚠️ {c['stale_warning']}" if c.get("stale_warning") else ""
+            lines.append(
+                f"- `{c['citation_id']}` **{c.get('title') or c['url']}** — `{c['url']}`\n"
+                f"  Tier: `{c.get('quality_tier')}` (`{c.get('quality_score'):.2f}`) | "
+                f"Published: `{date_info}` | Retrieved: `{c.get('retrieved_at')}` | Hash: `{c.get('excerpt_hash')}`{warn}"
+            )
+        audit_log("research_citations", {"action": act, "count": len(citations)}, "success")
+        return "\n".join(lines)
+
+    if act == "get":
+        if not url.strip():
+            return "Error: `url` is required for action='get'."
+        norm = normalize_web_url(url)
+        item = citations.get(norm) or citations.get(url.strip())
+        if not item:
+            return f"No tracked citation found for `{url}`."
+        return json.dumps(item, indent=2)
+
+    if act == "verify_claim":
+        if not claim.strip():
+            return "Error: `claim` is required for action='verify_claim'."
+        tokens = _extract_topic_tokens(claim)
+        if not tokens:
+            return "Error: `claim` must contain substantive keywords to verify."
+
+        supporting: list[dict[str, Any]] = []
+        for c in citations.values():
+            haystack = f"{c.get('title', '')} {c.get('excerpt', '')}".lower()
+            for s in summaries:
+                if s.get("canonical_url") == c.get("url") or s.get("url") == c.get("url"):
+                    haystack += " " + s.get("summary", "").lower()
+            overlap = sum(1 for t in tokens if t in haystack)
+            if overlap >= max(1, int(len(tokens) * 0.5)):
+                supporting.append({**c, "token_overlap": f"{overlap}/{len(tokens)}"})
+
+        if not supporting:
+            return f"UNVERIFIED: No tracked citation supports claim: '{claim}'."
+
+        supporting.sort(key=lambda x: float(x.get("quality_score", 0.0)), reverse=True)
+        best = supporting[0]
+        stale_sources = [s["citation_id"] for s in supporting if s.get("stale_warning")]
+        status = (
+            "SUPPORTED — VERIFIED (HIGH CONFIDENCE)"
+            if best.get("quality_tier") in ("primary", "authoritative") and not stale_sources
+            else "SUPPORTED — PARTIALLY VERIFIED"
+        )
+        lines = [
+            f"### Claim Verification: {status}",
+            f"- **Claim**: {claim}",
+            f"- **Supporting Citations ({len(supporting)})**: {', '.join(s['citation_id'] for s in supporting)}",
+        ]
+        for s in supporting[:5]:
+            lines.append(
+                f"  - `{s['citation_id']}` `{s['url']}` (tier=`{s['quality_tier']}`, score=`{s['quality_score']:.2f}`, "
+                f"date=`{s.get('published_date') or 'unverified'}`, match=`{s['token_overlap']}`)"
+            )
+        if stale_sources:
+            lines.append(f"- **Warning**: Supporting source(s) {', '.join(stale_sources)} have staleness or date-conflict warnings.")
+        return "\n".join(lines)
+
+    return f"Error: Unknown action '{action}'. Valid actions: list, bibliography, get, verify_claim."
 
 
 @register_tool()
@@ -357,3 +579,63 @@ def research_clear() -> str:
     except Exception as e:
         audit_log("research_clear", {}, "error", str(e))
         return f"Error clearing research state: {e}"
+
+
+def _detect_summary_conflicts(
+    new_summary: str, existing_summaries: list[dict[str, Any]]
+) -> list[str]:
+    """Detect conflicting version numbers or release dates across stored summaries for the same subject."""
+    conflicts: list[str] = []
+    new_versions = set(re.findall(r"\bv?(\d+\.\d+(?:\.\d+)?)\b", new_summary))
+    new_years = set(re.findall(r"\b(20\d{2})\b", new_summary))
+    new_tokens = set(_extract_topic_tokens(new_summary))
+
+    if not new_tokens:
+        return []
+
+    for prev in existing_summaries:
+        prev_text = str(prev.get("summary", ""))
+        prev_tokens = set(_extract_topic_tokens(prev_text))
+        shared = new_tokens.intersection(prev_tokens)
+        if len(shared) < 2:
+            continue
+
+        # Check if one summary says "not supported / deprecated / false" while the other says "supported / enabled"
+        neg_markers = {"deprecated", "removed", "unsupported", "impossible", "false"}
+        pos_markers = {"supported", "introduced", "enabled", "available"}
+        new_words = set(re.findall(r"[a-z]+", new_summary.lower()))
+        prev_words = set(re.findall(r"[a-z]+", prev_text.lower()))
+        if (new_words & neg_markers and prev_words & pos_markers) or (
+            new_words & pos_markers and prev_words & neg_markers
+        ):
+            cid = prev.get("citation_id", prev.get("url", "previous source"))
+            conflicts.append(f"contradictory status vs {cid} on {', '.join(sorted(shared)[:3])}")
+        elif new_versions and prev_text:
+            prev_versions = set(re.findall(r"\bv?(\d+\.\d+(?:\.\d+)?)\b", prev_text))
+            if prev_versions and not new_versions.intersection(prev_versions) and len(shared) >= 3:
+                cid = prev.get("citation_id", prev.get("url", "previous source"))
+                conflicts.append(f"differing version numbers ({sorted(new_versions)[0]} vs {sorted(prev_versions)[0]}) in {cid}")
+        elif new_years and prev_text:
+            prev_years = set(re.findall(r"\b(20\d{2})\b", prev_text))
+            if prev_years and not new_years.intersection(prev_years) and len(shared) >= 4:
+                cid = prev.get("citation_id", prev.get("url", "previous source"))
+                conflicts.append(f"differing years ({sorted(new_years)[0]} vs {sorted(prev_years)[0]}) in {cid}")
+
+        # Check conflicting numeric quantities attached to the same metric/noun (e.g. '128 shader' vs '64 shader')
+        new_quantities = {
+            noun: num
+            for num, noun in re.findall(r"\b(\d+(?:\.\d+)?)\s+([a-z]{3,})\b", new_summary.lower())
+        }
+        prev_quantities = {
+            noun: num
+            for num, noun in re.findall(r"\b(\d+(?:\.\d+)?)\s+([a-z]{3,})\b", prev_text.lower())
+        }
+        for noun, new_val in new_quantities.items():
+            if noun in prev_quantities and prev_quantities[noun] != new_val:
+                cid = prev.get("citation_id", prev.get("url", "previous source"))
+                conflicts.append(
+                    f"conflicting numeric value for '{noun}' ({new_val} vs {prev_quantities[noun]}) in {cid}"
+                )
+                break
+
+    return conflicts

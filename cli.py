@@ -28,7 +28,7 @@ async def watchdog_execute(coro, action_name):
         try:
             return await asyncio.wait_for(asyncio.shield(task), timeout=interval)
         except asyncio.TimeoutError:
-            console.print(f"\n[bold yellow]yolo>[/bold yellow] Tool '{action_name}' is still running after {interval}s...")
+            console.print(f"\n[bold yellow]ciel>[/bold yellow] Tool '{action_name}' is still running after {interval}s...")
             try:
                 decision = await asyncio.to_thread(input, "Keep waiting for completion? (y/N/b): ")
                 decision = decision.strip().lower()
@@ -50,7 +50,7 @@ async def repl(user_id: int, initial_prompt: Optional[str] = None) -> None:
     session = session_manager.get_or_create(user_id)
 
     if not initial_prompt:
-        console.print(Panel("[bold green]YOLO CLI Agentic IDE Ready[/bold green]\nType `exit` to quit.", expand=False))
+        console.print(Panel("[bold cyan]CIEL CLI (Manas: Ciel) Agentic IDE Ready[/bold cyan]\nType `exit` to quit.", expand=False))
     
     first_turn = True
     while True:
@@ -98,7 +98,7 @@ async def repl(user_id: int, initial_prompt: Optional[str] = None) -> None:
                     memory_service=session_manager.memory,
                 )
                 
-                console.print("\n[bold green]yolo>[/bold green]")
+                console.print("\n[bold cyan]ciel>[/bold cyan]")
                 console.print(Markdown(response))
                 console.print("-" * 20)
                 
@@ -127,7 +127,7 @@ async def repl(user_id: int, initial_prompt: Optional[str] = None) -> None:
                     )
                     
                     if result == "__BACKGROUND__":
-                        console.print("[bold yellow]yolo>[/bold yellow] Turning current mission into a background task...")
+                        console.print("[bold yellow]ciel>[/bold yellow] Turning current mission into a background task...")
                         await agent.execute_tool_direct(
                             "run_background_mission",
                             {"objective": current_prompt},
@@ -152,13 +152,17 @@ async def repl(user_id: int, initial_prompt: Optional[str] = None) -> None:
                             "name": e.action,
                             "content": result
                         })
-                    
+                    session.pending_confirmations = [
+                        c for c in session.pending_confirmations
+                        if c.get("tool_call_id") != e.tool_call_id
+                    ]
                     session.mark_dirty()
                     session_manager.save(user_id)
                     is_resume = True # Continue the same turn
                     continue
                 elif decision in {"b", "background"}:
-                    console.print(f"[bold yellow]yolo>[/bold yellow] Backgrounding mission: {current_prompt}")
+                    session.pending_confirmations.clear()
+                    console.print(f"[bold yellow]ciel>[/bold yellow] Backgrounding mission: {current_prompt}")
                     await agent.execute_tool_direct(
                         "run_background_mission",
                         {"objective": current_prompt},
@@ -167,7 +171,7 @@ async def repl(user_id: int, initial_prompt: Optional[str] = None) -> None:
                     )
                     break # Exit interactive turn
                 else:
-                    console.print("[bold red]yolo> Action denied.[/bold red]")
+                    console.print("[bold red]ciel> Action denied.[/bold red]")
                     found = False
                     for msg in reversed(session.message_history):
                         if msg.get("role") == "tool" and msg.get("tool_call_id") == e.tool_call_id:
@@ -181,17 +185,21 @@ async def repl(user_id: int, initial_prompt: Optional[str] = None) -> None:
                             "name": e.action,
                             "content": "Action denied by user."
                         })
+                    session.pending_confirmations = [
+                        c for c in session.pending_confirmations
+                        if c.get("tool_call_id") != e.tool_call_id
+                    ]
                     session.mark_dirty()
                     session_manager.save(user_id)
                     is_resume = True
                     continue
             except Exception as e:
-                console.print(f"[bold red]yolo> Error: {e}[/bold red]")
+                console.print(f"[bold red]ciel> Error: {e}[/bold red]")
                 break
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Yolo personal CLI")
+    parser = argparse.ArgumentParser(description="Ciel personal CLI")
     parser.add_argument("--user-id", type=int, default=1, help="Local CLI user id")
     parser.add_argument("--tui", action="store_true", default=True, help="Launch TUI interface (default)")
     parser.add_argument("--no-tui", action="store_false", dest="tui", help="Disable TUI and use classic REPL")
@@ -207,7 +215,7 @@ def main() -> None:
     if args.tui and sys.stdin.isatty():
         try:
             from tui import AgenticIDE
-            app = AgenticIDE()
+            app = AgenticIDE(user_id=args.user_id)
             app.run()
         except ImportError:
             print("TUI dependencies not found. Falling back to REPL.")

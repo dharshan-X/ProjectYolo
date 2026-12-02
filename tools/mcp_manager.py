@@ -241,7 +241,7 @@ class MCPManager:
                         "function": {
                             "name": tool_name,
                             "description": f"[MCP: {server_name}] {t.description or ''}",
-                            "parameters": t.inputSchema
+                            "parameters": getattr(t, "inputSchema", None) or getattr(t, "input_schema", None)
                             or {"type": "object", "properties": {}},
                         },
                     }
@@ -328,19 +328,8 @@ class MCPManager:
                 timeout=MCP_TOOL_CALL_TIMEOUT_SECONDS,
             )
 
-            # Normalize result
-            if isinstance(result.content, str):
-                return result.content
-            if isinstance(result.content, list):
-                normalized = []
-                for item in result.content:
-                    text = getattr(item, "text", None)
-                    if text is not None:
-                        normalized.append(str(text))
-                    else:
-                        normalized.append(str(item))
-                return "\n".join(normalized)
-            return str(result.content)
+            from tool_results import normalize_mcp_result
+            return normalize_mcp_result(result, tool_name)
 
         except asyncio.TimeoutError:
             detail = f"Tool call timed out after {MCP_TOOL_CALL_TIMEOUT_SECONDS}s"
@@ -359,6 +348,86 @@ class MCPManager:
                 str(e),
             )
             return f"Error executing MCP tool {tool_name}: {e}"
+
+    async def refresh_tools(self, server_name: Optional[str] = None) -> dict:
+        """Re-query connected MCP servers for updated tool lists without restarting sessions."""
+        changes = {"added": [], "removed": [], "servers": {}}
+        target_servers = [server_name] if server_name else list(self.sessions.keys())
+
+        for s_name in target_servers:
+            session = self.sessions.get(s_name)
+            if not session:
+                changes["servers"][s_name] = "not_connected"
+                continue
+
+            try:
+                tools_res = await asyncio.wait_for(
+                    session.list_tools(), timeout=MCP_CONNECT_TIMEOUT_SECONDS
+                )
+                current_server_tools = {
+                    t: orig
+                    for t, orig in self._tool_to_original_name.items()
+                    if self._tool_to_server.get(t) == s_name
+                }
+                new_tool_names = set()
+
+                for t in tools_res.tools:
+                    existing = [
+                        k for k, orig in current_server_tools.items() if orig == t.name
+                    ]
+                    if existing:
+                        tool_name = existing[0]
+                        for schema in self.tool_schemas:
+                            if schema["function"]["name"] == tool_name:
+                                schema["function"]["description"] = f"[MCP: {s_name}] {t.description or ''}"
+                                schema["function"]["parameters"] = (
+                                    getattr(t, "inputSchema", None) or getattr(t, "input_schema", None)
+                                    or {"type": "object", "properties": {}}
+                                )
+                        new_tool_names.add(tool_name)
+                    else:
+                        tool_name = t.name
+                        if (
+                            tool_name in TOOL_REGISTRY
+                            or tool_name in self._tool_to_server
+                        ):
+                            tool_name = f"{s_name}__{t.name}"
+                            base_name = tool_name
+                            suffix = 2
+                            while tool_name in TOOL_REGISTRY or tool_name in self._tool_to_server:
+                                tool_name = f"{base_name}__{suffix}"
+                                suffix += 1
+                        schema = {
+                            "type": "function",
+                            "function": {
+                                "name": tool_name,
+                                "description": f"[MCP: {s_name}] {t.description or ''}",
+                                "parameters": getattr(t, "inputSchema", None) or getattr(t, "input_schema", None)
+                                or {"type": "object", "properties": {}},
+                            },
+                        }
+                        self.tool_schemas.append(schema)
+                        self._tool_to_server[tool_name] = s_name
+                        self._tool_to_original_name[tool_name] = t.name
+                        changes["added"].append(tool_name)
+                        new_tool_names.add(tool_name)
+
+                for old_t in list(current_server_tools.keys()):
+                    if old_t not in new_tool_names:
+                        self.tool_schemas = [
+                            s
+                            for s in self.tool_schemas
+                            if s.get("function", {}).get("name") != old_t
+                        ]
+                        self._tool_to_server.pop(old_t, None)
+                        self._tool_to_original_name.pop(old_t, None)
+                        changes["removed"].append(old_t)
+
+                changes["servers"][s_name] = f"connected ({len(tools_res.tools)} tools)"
+            except Exception as exc:
+                changes["servers"][s_name] = f"error: {exc}"
+
+        return changes
 
 
 # Global instance
@@ -387,3 +456,61 @@ async def list_mcp_servers() -> str:
             lines.append(f"  URL: {config.get('url')}")
 
     return "\n".join(lines)
+
+
+@register_tool("refresh_mcp_tools")
+async def refresh_mcp_tools(server: Optional[str] = None) -> str:
+    """Re-query connected MCP servers and update available tools dynamically."""
+    changes = await mcp_manager.refresh_tools(server)
+    lines = ["MCP Tool Refresh Results:"]
+    for s, st in changes["servers"].items():
+        lines.append(f"  • {s}: {st}")
+    if changes["added"]:
+        lines.append(f"  Added tools: {', '.join(changes['added'])}")
+    if changes["removed"]:
+        lines.append(f"  Removed tools: {', '.join(changes['removed'])}")
+    if not changes["added"] and not changes["removed"]:
+        lines.append("  No tool definition changes detected.")
+    audit_log(
+        "refresh_mcp_tools",
+        {
+            "server": server,
+            "added": len(changes["added"]),
+            "removed": len(changes["removed"]),
+        },
+        "success",
+    )
+    return "\n".join(lines)
+
+
+@register_tool("wait_for_mcp_servers")
+async def wait_for_mcp_servers(
+    servers: Optional[list[str]] = None, timeout: float = 10.0
+) -> str:
+    """Wait for background MCP servers that are still connecting or initializing."""
+    await mcp_manager.initialize()
+    target_servers = servers or list(mcp_manager.servers.keys())
+    pending = [s for s in target_servers if s not in mcp_manager.sessions]
+
+    if not pending:
+        audit_log("wait_for_mcp_servers", {"ready": True}, "success")
+        return f"All requested MCP servers are connected ({len(target_servers)} servers ready)."
+
+    start_time = asyncio.get_running_loop().time()
+    while pending and (asyncio.get_running_loop().time() - start_time) < timeout:
+        await asyncio.sleep(0.5)
+        pending = [s for s in target_servers if s not in mcp_manager.sessions]
+
+    status_lines = []
+    for s in target_servers:
+        is_ready = s in mcp_manager.sessions
+        status_lines.append(
+            f"  • {s}: {'Ready' if is_ready else 'Disconnected / Pending'}"
+        )
+
+    audit_log(
+        "wait_for_mcp_servers",
+        {"servers": target_servers, "all_ready": len(pending) == 0},
+        "success",
+    )
+    return "MCP Server Connection Status:\n" + "\n".join(status_lines)

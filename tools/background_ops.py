@@ -3,7 +3,11 @@ import asyncio
 import uuid
 import logging
 from typing import Callable, Set
-from tools.database_ops import add_background_task, update_background_task
+from tools.database_ops import (
+    add_background_task,
+    list_background_tasks as _db_list_background_tasks,
+    update_background_task,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +113,41 @@ async def dispatch_parallel_agents(
     ]
     for task_id, objective, index in task_specs:
         lines.append(f"{index}. `{task_id}` -> {objective}")
+    return "\n".join(lines)
+
+
+@register_tool()
+def list_background_tasks(user_id: int = 1, limit: int = 10) -> str:
+    """List recent background missions, parallel tasks, and durable OS jobs for the current user."""
+    if not isinstance(limit, int) or limit < 1:
+        return "Error: `limit` must be a positive integer."
+    capped = min(limit, 100)
+    rows = _db_list_background_tasks(user_id=user_id, limit=capped)
+    from tools.database_ops import list_background_jobs
+
+    jobs = {j["job_id"]: j for j in list_background_jobs(user_id=user_id, limit=capped)}
+    if not rows and not jobs:
+        return "No background tasks found."
+
+    lines = [f"### Recent Background Tasks ({len(rows)} shown):"]
+    seen_ids: set[str] = set()
+    for task_id, objective, status, created_at in rows:
+        seen_ids.add(task_id)
+        if task_id in jobs:
+            j = jobs[task_id]
+            lines.append(
+                f"- `{task_id}` [{j['status']}] ({created_at}): {objective} "
+                f"— progress `{j['progress_pct']:.1f}%` ({j.get('progress_stage', '')})"
+            )
+        else:
+            lines.append(f"- `{task_id}` [{status}] ({created_at}): {objective}")
+
+    for jid, j in jobs.items():
+        if jid not in seen_ids:
+            lines.append(
+                f"- `{jid}` [{j['status']}] ({j.get('created_at', '')}): [{j['kind']}] {j['name']} "
+                f"— progress `{j['progress_pct']:.1f}%` ({j.get('progress_stage', '')})"
+            )
     return "\n".join(lines)
 
 

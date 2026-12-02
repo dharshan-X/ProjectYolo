@@ -206,3 +206,75 @@ async def test_dispatcher_non_retryable_error_no_retries():
         assert len(retry_calls) == 0
         assert "not a file" in res.lower() or "error" in res.lower()
 
+
+# --- zip_history_payload: must preserve active turn's fresh tool outputs ---
+
+def test_zip_history_preserves_active_turn_tool_output(monkeypatch):
+    from agent import zip_history_payload
+    from session import Session
+
+    monkeypatch.setenv("REQUEST_ZIPPING", "true")
+    monkeypatch.setenv("REQUEST_ZIPPING_THRESHOLD", "50")
+    monkeypatch.setenv("REQUEST_ZIPPING_KEEP_HEAD", "20")
+    monkeypatch.setenv("REQUEST_ZIPPING_KEEP_TAIL", "15")
+
+    old_tool_output = "O" * 100
+    fresh_tool_output = "F" * 100
+    history = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "turn 1"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c1"}]},
+        {"role": "tool", "tool_call_id": "c1", "content": old_tool_output},
+        {"role": "user", "content": "turn 2"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c2"}]},
+        {"role": "tool", "tool_call_id": "c2", "content": fresh_tool_output},
+    ]
+    session = Session(user_id=1, message_history=history)
+    zipped = zip_history_payload(history, session)
+
+    assert "REQUEST ZIPPED" in zipped[3]["content"]
+    assert zipped[6]["content"] == fresh_tool_output
+
+
+# --- _is_complex_task_prompt: enables think_mode on engineering/bugfix tasks ---
+
+@pytest.mark.parametrize("prompt,expected", [
+    ("fix the login bug in auth.py", True),
+    ("investigate why the test fails", True),
+    ("implement rate limiting for the API", True),
+    ("say hello", False),
+    ("hi there", False),
+])
+def test_complex_task_prompt_detection(prompt, expected):
+    from prompt_builder import _is_complex_task_prompt
+    assert _is_complex_task_prompt(prompt) is expected
+
+
+# --- _map_to_codex_tool: uses existing repo run_tool.py path ---
+
+def test_map_to_codex_tool_uses_real_repo_runner_path():
+    from pathlib import Path
+    from agent import _map_to_codex_tool
+
+    name, args = _map_to_codex_tool("web_search", {"query": "python asyncio"})
+    assert name == "exec_command"
+    expected_runner = str(Path(__file__).resolve().parent.parent / "run_tool.py")
+    assert expected_runner in args["cmd"]
+
+
+# --- TieredMemoryEngine: "I am ..." does not wipe user's name in L3 ---
+
+def test_memory_consolidation_preserves_name_against_i_am_phrases(tmp_path):
+    from tools.yolo_memory import TieredMemoryEngine
+
+    engine = TieredMemoryEngine(db_path=tmp_path / "mem.db")
+    engine.add("My name is Alice", user_id=1, importance=9.0)
+    engine.consolidate_memories(user_id=1)
+
+    engine.add("User: I am debugging an issue\nAssistant: I am checking the logs", user_id=1, importance=6.0)
+    engine.consolidate_memories(user_id=1)
+
+    facts = [r["memory"] for r in engine.get_all({"user_id": 1}) if r["id"].startswith("l3_")]
+    assert any("My name is Alice" in f for f in facts)
+
+

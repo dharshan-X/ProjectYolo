@@ -595,7 +595,7 @@ async def _handle_chat_completions_stream(
             prev_len = len(content)
             if delta:
                 await stream_queue.put(("delta", delta))
-        elif signal_text.startswith(yolo_agent.TUIMessage.STREAM + "_END"):
+        elif signal_text.startswith(yolo_agent.TUIMessage.STREAM_END):
             await stream_queue.put(("end", ""))
         elif signal_text.startswith("__STATUS__:"):
             # ignore status for OpenAI stream
@@ -1121,7 +1121,7 @@ async def _handle_responses_stream(
 
             if event_type == "tool_call":
                 if isinstance(payload, dict):
-                    call_id = payload.get("call_id", "")
+                    call_id = payload.get("call_id") or payload.get("id") or ""
                     if call_id:
                         active_tool_calls[call_id] = payload
                     else:
@@ -1130,7 +1130,7 @@ async def _handle_responses_stream(
             elif event_type == "tool_result":
                 if not isinstance(payload, dict):
                     payload = {}
-                call_id = payload.get("call_id", "")
+                call_id = payload.get("call_id") or payload.get("id") or ""
                 call_info = active_tool_calls.pop(call_id, {})
                 func_name = payload.get("name") or call_info.get("name", "tool")
                 func_args = call_info.get("args") or payload.get("args", {})
@@ -1257,6 +1257,8 @@ def create_app() -> web.Application:
     # Anthropic compat
     app.router.add_post("/v1/messages", handle_anthropic_messages)
     app.router.add_post("/v1/messages/count_tokens", handle_anthropic_messages)  # reuse
+    app.router.add_post("/messages", handle_anthropic_messages)
+    app.router.add_post("/messages/count_tokens", handle_anthropic_messages)
     # Health
     app.router.add_get("/health", handle_health)
     app.router.add_get("/v1/health", handle_health)

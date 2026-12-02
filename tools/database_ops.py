@@ -143,6 +143,39 @@ def init_db():
             )
         """)
 
+        # Background Jobs Table: Durable OS execution for builds, renders, downloads, installs, and test suites
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS background_jobs (
+                job_id TEXT PRIMARY KEY,
+                user_id INTEGER,
+                name TEXT,
+                kind TEXT,
+                command TEXT,
+                cwd TEXT,
+                env_json TEXT,
+                status TEXT,
+                pid INTEGER,
+                pgid INTEGER,
+                exit_code INTEGER,
+                attempt INTEGER DEFAULT 1,
+                max_retries INTEGER DEFAULT 2,
+                progress_pct REAL DEFAULT 0.0,
+                progress_stage TEXT DEFAULT '',
+                eta_seconds REAL,
+                checkpoint_json TEXT DEFAULT '{}',
+                expected_artifacts_json TEXT DEFAULT '[]',
+                artifact_report_json TEXT DEFAULT '{}',
+                diagnosis_json TEXT DEFAULT '[]',
+                log_path TEXT DEFAULT '',
+                log_summary TEXT DEFAULT '',
+                notify_on_complete BOOLEAN DEFAULT 1,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                started_at TIMESTAMP,
+                completed_at TIMESTAMP
+            )
+        """)
+
         # Migrations
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -168,6 +201,9 @@ def init_db():
         if current_version < 3:
             _ensure_column_exists(conn, "background_tasks", "swarm_id", "TEXT")
             cursor.execute("INSERT INTO schema_migrations (version) VALUES (3)")
+
+        if current_version < 4:
+            cursor.execute("INSERT INTO schema_migrations (version) VALUES (4)")
 
 
 def add_cron(user_id: int, task_description: str, interval_minutes: int):
@@ -417,6 +453,37 @@ def get_worker_status(task_id: str) -> dict:
         return {"status": "not_found", "result": None}
 
 
+def list_worker_tasks(user_id: int, limit: int = 50) -> list[dict]:
+    """List role workers owned by a user, excluding detached missions."""
+    with _conn_ctx() as conn:
+        rows = conn.execute(
+            "SELECT task_id, objective, status, created_at FROM background_tasks "
+            "WHERE user_id = ? AND task_id GLOB 'w_*' "
+            "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+            (user_id, limit),
+        ).fetchall()
+    return [dict(zip(("task_id", "objective", "status", "created_at"), row)) for row in rows]
+
+
+def read_worker_task(user_id: int, task_id: str) -> dict | None:
+    """Read a worker's full result/history only within its owner's session."""
+    with _conn_ctx() as conn:
+        row = conn.execute(
+            "SELECT task_id, objective, status, result, history, swarm_id, created_at "
+            "FROM background_tasks WHERE user_id = ? AND task_id = ? AND task_id GLOB 'w_*'",
+            (user_id, task_id),
+        ).fetchone()
+    if row is None:
+        return None
+    record = dict(zip(("task_id", "objective", "status", "result", "history", "swarm_id", "created_at"), row))
+    try:
+        history = json.loads(record["history"] or "[]")
+        record["history"] = history if isinstance(history, list) else []
+    except (ValueError, TypeError):
+        record["history"] = []
+    return record
+
+
 def update_worker_status(task_id: str, status: str, result: str):
     with _conn_ctx() as conn:
         cursor = conn.cursor()
@@ -477,3 +544,158 @@ def get_swarm_messages(swarm_id: str, limit: int = 50) -> list[dict]:
         }
         for r in rows
     ]
+
+
+_BACKGROUND_JOB_COLS = (
+    "job_id",
+    "user_id",
+    "name",
+    "kind",
+    "command",
+    "cwd",
+    "env_json",
+    "status",
+    "pid",
+    "pgid",
+    "exit_code",
+    "attempt",
+    "max_retries",
+    "progress_pct",
+    "progress_stage",
+    "eta_seconds",
+    "checkpoint_json",
+    "expected_artifacts_json",
+    "artifact_report_json",
+    "diagnosis_json",
+    "log_path",
+    "log_summary",
+    "notify_on_complete",
+    "created_at",
+    "updated_at",
+    "started_at",
+    "completed_at",
+)
+
+
+def upsert_background_job(job_data: dict) -> None:
+    """Insert or update a durable background job record in SQLite."""
+    init_db()
+    with _conn_ctx() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO background_jobs (
+                job_id, user_id, name, kind, command, cwd, env_json, status,
+                pid, pgid, exit_code, attempt, max_retries, progress_pct,
+                progress_stage, eta_seconds, checkpoint_json,
+                expected_artifacts_json, artifact_report_json, diagnosis_json,
+                log_path, log_summary, notify_on_complete, created_at,
+                updated_at, started_at, completed_at
+            ) VALUES (
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                COALESCE(?, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP, ?, ?
+            )
+            ON CONFLICT(job_id) DO UPDATE SET
+                user_id=excluded.user_id,
+                name=excluded.name,
+                kind=excluded.kind,
+                command=excluded.command,
+                cwd=excluded.cwd,
+                env_json=excluded.env_json,
+                status=excluded.status,
+                pid=excluded.pid,
+                pgid=excluded.pgid,
+                exit_code=excluded.exit_code,
+                attempt=excluded.attempt,
+                max_retries=excluded.max_retries,
+                progress_pct=excluded.progress_pct,
+                progress_stage=excluded.progress_stage,
+                eta_seconds=excluded.eta_seconds,
+                checkpoint_json=excluded.checkpoint_json,
+                expected_artifacts_json=excluded.expected_artifacts_json,
+                artifact_report_json=excluded.artifact_report_json,
+                diagnosis_json=excluded.diagnosis_json,
+                log_path=excluded.log_path,
+                log_summary=excluded.log_summary,
+                notify_on_complete=excluded.notify_on_complete,
+                updated_at=CURRENT_TIMESTAMP,
+                started_at=COALESCE(excluded.started_at, background_jobs.started_at),
+                completed_at=excluded.completed_at
+            """,
+            (
+                job_data["job_id"],
+                int(job_data.get("user_id", 1)),
+                job_data.get("name", ""),
+                job_data.get("kind", "custom"),
+                job_data.get("command", ""),
+                job_data.get("cwd", ""),
+                json.dumps(job_data.get("env", {})),
+                job_data.get("status", "running"),
+                job_data.get("pid"),
+                job_data.get("pgid"),
+                job_data.get("exit_code"),
+                int(job_data.get("attempt", 1)),
+                int(job_data.get("max_retries", 2)),
+                float(job_data.get("progress_pct", 0.0)),
+                job_data.get("progress_stage", ""),
+                job_data.get("eta_seconds"),
+                json.dumps(job_data.get("checkpoint", {})),
+                json.dumps(job_data.get("expected_artifacts", [])),
+                json.dumps(job_data.get("artifact_report", {})),
+                json.dumps(job_data.get("diagnosis", [])),
+                job_data.get("log_path", ""),
+                job_data.get("log_summary", ""),
+                1 if job_data.get("notify_on_complete", True) else 0,
+                job_data.get("created_at"),
+                job_data.get("started_at"),
+                job_data.get("completed_at"),
+            ),
+        )
+
+
+def _row_to_job_dict(row: tuple) -> dict:
+    rec = dict(zip(_BACKGROUND_JOB_COLS, row))
+    for json_col, field_name, default_val in (
+        ("env_json", "env", {}),
+        ("checkpoint_json", "checkpoint", {}),
+        ("expected_artifacts_json", "expected_artifacts", []),
+        ("artifact_report_json", "artifact_report", {}),
+        ("diagnosis_json", "diagnosis", []),
+    ):
+        raw = rec.pop(json_col, None)
+        try:
+            rec[field_name] = json.loads(raw) if raw else default_val
+        except Exception:
+            rec[field_name] = default_val
+    rec["notify_on_complete"] = bool(rec.get("notify_on_complete", 1))
+    return rec
+
+
+def get_background_job(job_id: str) -> dict | None:
+    """Retrieve a single background job record by ID."""
+    init_db()
+    with _conn_ctx() as conn:
+        row = conn.execute(
+            f"SELECT {', '.join(_BACKGROUND_JOB_COLS)} FROM background_jobs WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+    return _row_to_job_dict(row) if row else None
+
+
+def list_background_jobs(user_id: int | None = None, limit: int = 20) -> list[dict]:
+    """List durable background jobs ordered by creation time descending."""
+    init_db()
+    with _conn_ctx() as conn:
+        if user_id is not None:
+            rows = conn.execute(
+                f"SELECT {', '.join(_BACKGROUND_JOB_COLS)} FROM background_jobs "
+                "WHERE user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (user_id, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                f"SELECT {', '.join(_BACKGROUND_JOB_COLS)} FROM background_jobs "
+                "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+    return [_row_to_job_dict(r) for r in rows]

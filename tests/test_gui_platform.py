@@ -1167,5 +1167,78 @@ def test_raw_x11_take_screenshot_blank_in_memory(monkeypatch):
         gui_ops._raw_x11_take_screenshot(save_path=None)
 
 
+def test_wayland_hyprland_cursor_move_and_click(monkeypatch):
+    from types import SimpleNamespace
+    from tools.gui.platform.wayland import WaylandBackend
+
+    monkeypatch.setenv("XDG_CURRENT_DESKTOP", "Hyprland")
+    monkeypatch.setattr(
+        "shutil.which",
+        lambda cmd: f"/usr/bin/{cmd}" if cmd in ("hyprctl", "ydotool") else None,
+    )
+    backend = WaylandBackend()
+    commands = []
+
+    def fake_run(cmd, **kwargs):
+        commands.append(cmd)
+        return SimpleNamespace(returncode=0, stdout="ok")
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    backend.emit_click(320, 240, button="left", clicks=1)
+
+    assert ["hyprctl", "dispatch", "hl.dsp.cursor.move({ x = 320, y = 240 })"] in commands
+    assert ["ydotool", "click", "0xC0"] in commands
+    # Must NOT call ydotool mousemove --absolute when hyprctl cursor move succeeds
+    assert not any(c[:3] == ["ydotool", "mousemove", "--absolute"] for c in commands)
+
+
+def test_wayland_focus_window_hyprland_deprioritizes_self(monkeypatch):
+    from types import SimpleNamespace
+    from tools.gui.platform.wayland import WaylandBackend
+
+    monkeypatch.setenv("XDG_CURRENT_DESKTOP", "Hyprland")
+    monkeypatch.setattr("shutil.which", lambda cmd: "/usr/bin/hyprctl" if cmd == "hyprctl" else None)
+    backend = WaylandBackend()
+
+    monkeypatch.setattr(
+        backend,
+        "get_active_windows",
+        lambda: [
+            {
+                "id": "0xaaa",
+                "title": "yolo-desktop",
+                "app_name": "yolo-desktop",
+                "x": 0,
+                "y": 0,
+                "w": 600,
+                "h": 768,
+                "on_active_workspace": True,
+                "is_active": True,
+            },
+            {
+                "id": "0xbbb",
+                "title": "Desktop Files",
+                "app_name": "org.gnome.Nautilus",
+                "x": 600,
+                "y": 0,
+                "w": 766,
+                "h": 768,
+                "on_active_workspace": True,
+                "is_active": False,
+            },
+        ],
+    )
+    dispatched = []
+
+    def fake_run(cmd, **kwargs):
+        dispatched.append(cmd)
+        return SimpleNamespace(returncode=0, stdout="ok")
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    assert backend.focus_window("desktop") is True
+    assert dispatched[0] == ["hyprctl", "dispatch", 'hl.dsp.focus({ window = "address:0xbbb" })']
+
+
+
 
 

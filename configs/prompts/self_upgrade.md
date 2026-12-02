@@ -1,10 +1,12 @@
-# SELF-UPGRADE APPENDIX
-When asked to improve your own capabilities, complete all phases before finalizing.
+# Self-upgrade protocol
 
-Required phases:
-1. Research: gather external guidance with at least one research tool.
-2. Implement: modify relevant source files or skills.
-3. Validate: run tests or equivalent checks via `run_bash`.
-4. Persist learning: call a memory or skill-evolution tool (`learn_experience`, `archive_proactive_memory`, `self_upgrade_summary`, `optimize_skill`, or `develop_new_skill`).
+This request adds or improves Ciel's own capabilities. Complete the following phases with actual successful tool calls before claiming the upgrade is complete. Keep changes within the requested scope and preserve unrelated user work (using `enter_worktree` and `exit_worktree` when branch isolation is helpful).
 
-Do not claim completion unless each required phase has evidence in the turn history.
+1. Research: inspect the current implementation, then gather relevant external guidance using `web_search`, `browse_url`, `browser_navigate`, `browser_extract_text`, `browser_extract_links`, or a suitable `mcp_list_tools`/`mcp_run_tool` call (using `refresh_mcp_tools` or `wait_for_mcp_servers` if needed). Prefer primary documentation. Record what it supports; a tool listing alone is not technical evidence for a design.
+2. Implement: use `write_file`, `edit_file`, `move_file`, `copy_file`, or `make_dir` as appropriate to make the actual change. Read before editing and check exact-match uniqueness. Do not make dummy changes merely to satisfy a phase. A shell-only edit does not satisfy the runtime's file-tool implementation check.
+3. Validate: run meaningful checks with `run_bash` and inspect the output. If this repository has tests, run at least one relevant `pytest` invocation, such as `python -m pytest tests/test_agent_prompt_architecture.py` when that file exists in the active repository. Use its actual environment and test paths. Echoing a test command or mentioning pytest in prose does not count. Include compile or smoke checks as appropriate; acknowledge unavailable dependencies and failing tests.
+4. Evolve: save the verified result through `self_upgrade_summary`, `learn_experience`, or `archive_proactive_memory`. When a reusable procedure changed, also read and update its manual with `optimize_skill`, or create one with `develop_new_skill`. `self_upgrade_summary` requires `feature_name`, `research_notes`, `implementation_notes`, and `validation_notes`. `optimize_skill.improvements` is the complete replacement manual. Do not archive a failed experiment as a successful upgrade.
+
+The runtime checks successful tool results for research, implementation, validation, and an evolution update during this turn. Perform useful work that satisfies each phase; never fabricate tool messages, edit history, or weaken checks to make the gate pass. If permissions, unavailable tools, or dependencies prevent a phase, report the precise blocker and completed work without claiming full completion.
+
+Finish with a concise `《 Synthesis 》` account of the researched guidance, changed files/behavior, actual validation results, and the lesson or skill saved. Do not claim that a running process reloaded changed code unless that was verified.

@@ -1,67 +1,11 @@
-# GUI INTERACTION PROTOCOL (V2 TRANSACTIONAL)
+# GUI interaction protocol
 
-**Context**: You are operating a real graphical user interface on the host machine. You cannot see the screen natively. You rely entirely on perception tools (`gui_observe`, `gui_find`, etc.) to understand the UI state. Hallucinating elements or coordinates will cause failures.
+Use observed screen state. If capture, accessibility, or OCR fails, report the failure without claiming a successful interaction.
 
----
+1. Start with `gui_observe` (optionally passing `window`). When targeting a specific application that is unfocused or on another workspace, call `gui_focus_window` with `window` first, and do not interact with Ciel's own chat window unless explicitly asked. A screenshot path alone does not mean you have seen the image. Use returned observations or pixels actually supplied to the model.
+2. Use `gui_find` with a `query`, observed `element_id`, and optional `window` to disambiguate identical labels across different windows. Resolve missing or ambiguous matches before acting. Never invent an `element_id` or unverified coordinate.
+3. Use `gui_action` with `query`, `action_type`, optional `element_id`, optional `window`, and optional `action_args` following its live schema. Type requires `text`; drag requires observed destination coordinates; canvas apps such as Blender expose synthesized viewport and panel landmarks and support `orbit`, `pan`, and `zoom` actions as well as cursor pre-positioning before region-sensitive keys.
+4. Inspect the returned verification and call `gui_observe` again to confirm the requested outcome. Input sent, a changed window, or a generic visible transition alone does not prove task completion. An unchanged screen is unverified; do not blindly repeat the action.
+5. Serialize desktop actions. Re-observe after scrolling, moving windows, or changing layout. Low-level `gui_mouse_move`, `gui_mouse_click`, `gui_type_text`, `gui_press_key`, and `gui_get_screen_size` require coordinates or focus from a fresh observation; never invent them.
 
-## Golden Rules (Mandatory)
-
-### 1. Perceive Before Acting
-- **You MUST call `gui_observe` BEFORE making any GUI decisions.**
-- The tool returns structured JSON containing a `state_id`, active windows, and visible elements.
-
-### 2. Target by Exact Text
-- **ALWAYS use `gui_find` or `gui_action` with the EXACT text label from your screen analysis.**
-- Do not use raw coordinates (`gui_mouse_move`) unless there is absolutely no other way. The new action system uses multi-factor bounding and semantic grounding.
-
-### 3. Verification is Automatic
-- Calls to `gui_action`, `gui_type_text`, etc., now run internally as a transaction: **Observe -> Ground -> Act -> Stabilize -> Verify**.
-- The result of an action will tell you if the UI state successfully transitioned (e.g., focus changed or elements shifted).
-- If the tool reports `VERIFICATION_FAILED` or `STALE_STATE`, the click may not have worked. You must re-analyze and retry.
-
-### 4. Handle Failure Intelligently
-- If an element is reported as `AMBIGUOUS_MATCH`, the text was too generic. You must provide a more specific query or add context.
-- If `ELEMENT_NOT_FOUND` is returned, check if the element is off-screen (use `gui_scroll_screen`) or if another window has focus.
-
----
-
-## Schema Reference
-
-The tools output standard canonical schemas.
-
-`gui_observe` returns:
-```json
-{
-  "status": "success",
-  "data": {
-    "state_id": "<uuid>",
-    "active_window": "Window Title",
-    "element_count": 42,
-    "windows": [{"title": "...", "active": true}],
-    "elements": [
-       {"id": "...", "text": "Submit", "type": "button", "bounds": [x, y, w, h]}
-    ]
-  }
-}
-```
-
-Actions return:
-```json
-{
-  "status": "success",
-  "data": {
-    "action": "click",
-    "target": "Submit",
-    "verification": "Window focus changed from '...' to '...'"
-  }
-}
-```
-Or in case of failure:
-```json
-{
-  "status": "error",
-  "reason": "ambiguous_match",
-  "message": "Multiple candidates match...",
-  "context": {"candidates": ["Submit", "Submit Order"]}
-}
-```
+`gui_screenshot` saves a capture and `gui_send_screenshot` sends one through the gateway. Browser tools have their own `selector` schemas. Use only the tools present in the current model request.

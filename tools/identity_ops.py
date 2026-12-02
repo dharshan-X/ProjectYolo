@@ -1,16 +1,20 @@
+from pathlib import Path
 from tools.registry import register_tool
 from tools.base import YOLO_HOME, audit_log
 
 IDENTITY_FILE = YOLO_HOME / "identity.md"
+_BUNDLED_IDENTITY_FILE = Path(__file__).resolve().parents[1] / "configs" / "identity.md"
 
 
 @register_tool()
 def read_user_identity() -> str:
     """Read the current Master User Identity profile."""
     try:
-        if not IDENTITY_FILE.exists():
-            return "No User Identity profile found yet. I am still learning your style."
-        return IDENTITY_FILE.read_text(encoding="utf-8")
+        if IDENTITY_FILE.exists():
+            return IDENTITY_FILE.read_text(encoding="utf-8")
+        if _BUNDLED_IDENTITY_FILE.exists():
+            return _BUNDLED_IDENTITY_FILE.read_text(encoding="utf-8")
+        return "No User Identity profile found yet. I am still learning your style."
     except Exception as e:
         return f"Error reading identity: {e}"
 

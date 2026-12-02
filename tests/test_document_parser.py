@@ -62,21 +62,13 @@ def test_extract_text_xlsx(tmp_path):
 
 
 def test_extract_text_pdf(tmp_path):
-    from fpdf import FPDF
-    from fpdf.enums import XPos, YPos
+    import fitz
 
     pdf_file = tmp_path / "test.pdf"
-    pdf = FPDF()
-    pdf.add_page()
-    pdf.set_font("helvetica", size=12)
-    pdf.cell(
-        200,
-        10,
-        text="Hello PDF File Content",
-        new_x=XPos.LMARGIN,
-        new_y=YPos.NEXT,
-    )
-    pdf.output(str(pdf_file))
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text((72, 72), "Hello PDF File Content")
+        pdf.save(pdf_file)
 
     extracted = extract_text_from_file(pdf_file)
     assert "Hello PDF File Content" in extracted

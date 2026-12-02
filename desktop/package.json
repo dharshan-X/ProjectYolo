@@ -4,7 +4,9 @@
   "description": "Yolo — Desktop Chat Interface",
   "main": "main.js",
   "scripts": {
+    "prestart": "node -e \"if (!require('fs').existsSync('node_modules/electron/path.txt')) require('./node_modules/electron/install.js')\"",
     "start": "electron .",
+    "predev": "node -e \"if (!require('fs').existsSync('node_modules/electron/path.txt')) require('./node_modules/electron/install.js')\"",
     "dev": "electron . --dev",
     "bridge": "python3 api_bridge.py"
   },
@@ -18,5 +20,8 @@
   "devDependencies": {
     "@electron/rebuild": "^4.0.4",
     "electron": "^32.3.3"
+  },
+  "allowScripts": {
+    "electron@32.3.3": true
   }
 }

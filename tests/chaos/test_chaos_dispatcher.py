@@ -18,7 +18,7 @@ def chaos_error():
 def chaos_return_non_str():
     return {"status": "ok", "value": 42}
 
-@register_tool("chaos_transient_error")
+@register_tool("chaos_transient_error", retry_safe=True)
 def chaos_transient_error():
     global retry_count
     retry_count += 1

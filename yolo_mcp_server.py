@@ -24,6 +24,7 @@ import mcp.types as types
 import tools
 from tools import TOOLS_SCHEMAS
 from tool_dispatcher import execute_tool_direct
+from tool_results import result_is_error
 from session import Session
 
 # Configure logging strictly to stderr to keep stdout pure for JSON-RPC
@@ -33,10 +34,6 @@ logging.basicConfig(
     stream=sys.stderr,
 )
 logger = logging.getLogger("yolo-mcp")
-
-# Initialize MCP Server
-app = Server("yolo")
-
 
 def get_mcp_tools() -> List[types.Tool]:
     """Convert YOLO TOOLS_SCHEMAS into MCP Tool objects."""
@@ -58,18 +55,18 @@ def get_mcp_tools() -> List[types.Tool]:
     return tools_list
 
 
-@app.list_tools()
 async def handle_list_tools() -> List[types.Tool]:
     """Handle tools/list request from MCP client."""
     return get_mcp_tools()
 
 
-@app.call_tool()
 async def handle_call_tool(
     name: str, arguments: Optional[Dict[str, Any]] = None
 ) -> List[types.TextContent]:
     """Handle tools/call request from MCP client."""
-    args = arguments or {}
+    args = {} if arguments is None else arguments
+    if not isinstance(args, dict):
+        return [types.TextContent(type="text", text="Error: Tool arguments must be an object.")]
 
     # Defensive prefix stripping: Codex or clients may pass mcp__yolo__tool or yolo__tool
     clean_name = name
@@ -77,10 +74,6 @@ async def handle_call_tool(
         clean_name = clean_name[len("mcp__yolo__"):]
     elif clean_name.startswith("yolo__"):
         clean_name = clean_name[len("yolo__"):]
-    elif clean_name.startswith("mcp__"):
-        parts = clean_name.split("__", 2)
-        if len(parts) == 3:
-            clean_name = parts[2]
 
     logger.info("Executing tool: %s (resolved: %s) with args: %s", name, clean_name, list(args.keys()))
 
@@ -103,6 +96,29 @@ async def handle_call_tool(
     except Exception as exc:
         logger.error("Error executing tool %s (%s): %s", name, clean_name, exc)
         return [types.TextContent(type="text", text=f"Error executing {name}: {exc}")]
+
+
+async def _call_tool_result(name, arguments):
+    content = await handle_call_tool(name, arguments)
+    return types.CallToolResult(
+        content=content, isError=any(result_is_error(item.text) for item in content)
+    )
+
+
+# SDK 2 uses constructor handlers; SDK 1 uses decorators. Both must return the
+# MCP error flag as well as the error text.
+if hasattr(Server, "list_tools"):
+    app = Server("yolo")
+    app.list_tools()(handle_list_tools)
+    app.call_tool()(_call_tool_result)
+else:
+    async def _on_list_tools(_ctx, _params):
+        return types.ListToolsResult(tools=await handle_list_tools())
+
+    async def _on_call_tool(_ctx, params):
+        return await _call_tool_result(params.name, params.arguments)
+
+    app = Server("yolo", on_list_tools=_on_list_tools, on_call_tool=_on_call_tool)
 
 
 async def run_server():

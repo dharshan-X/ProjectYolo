@@ -20,7 +20,16 @@ except ImportError:  # pragma: no cover - non-Unix platforms
 from tools.settings import load_settings
 load_settings()
 
+import tempfile
+from pathlib import Path
 from tools.base import audit_log, resolve_and_verify_path, _get_int_env
+from tools.terminal_control import (
+    SHELL_STATE,
+    detect_interactive_prompt,
+    process_manage,
+    terminal_env,
+    terminal_history,
+)
 
 
 LOCAL_TIMEOUT_SECONDS = _get_int_env("BASH_TIMEOUT_SECONDS", 300)
@@ -37,6 +46,8 @@ class _TerminalSession:
     shell: str
     cwd: str
     created_at: float
+    last_prompt: str = ""
+    commands_count: int = 0
 
 
 _terminal_sessions: dict[str, _TerminalSession] = {}
@@ -161,15 +172,17 @@ def terminal_start(shell: str = "", cwd: str = "") -> str:
         # programmatically. Users can still pass shell="fish" explicitly.
         shell_bin = shell.strip() or "/bin/bash"
         target_cwd = (
-            str(resolve_and_verify_path(cwd)) if cwd and cwd.strip() else os.getcwd()
+            str(resolve_and_verify_path(cwd))
+            if cwd and cwd.strip()
+            else SHELL_STATE.get_cwd()
         )
         shell_parts = shlex.split(shell_bin)
         if not shell_parts:
             return "Error: Invalid shell command."
 
-        # Build a clean environment — keep TERM=xterm so programs produce
-        # full output (ASCII art, box-drawing, tables) instead of degraded plain text.
-        clean_env = os.environ.copy()
+        # Build a clean environment inheriting persistent shell state — keep TERM=xterm
+        # so programs produce full output instead of degraded plain text.
+        clean_env = SHELL_STATE.build_env()
         clean_env["TERM"] = "xterm-256color"
         clean_env["PS1"] = "$ "
         clean_env["PS2"] = "> "
@@ -250,6 +263,7 @@ def terminal_send(
 ) -> str:
     """Send text to an interactive terminal session (like typing then Enter)."""
     try:
+        t0 = time.monotonic()
         session = _get_session(session_id)
         if session.process.poll() is not None:
             return (
@@ -261,6 +275,15 @@ def terminal_send(
             payload += "\n"
 
         os.write(session.master_fd, payload.encode("utf-8", errors="replace"))
+        session.commands_count += 1
+        if append_newline and text.strip():
+            SHELL_STATE.record_command(
+                command=text.strip(),
+                cwd=session.cwd,
+                exit_code=0,
+                duration_ms=(time.monotonic() - t0) * 1000.0,
+                shell=f"pty:{session.shell}",
+            )
         audit_log(
             "terminal_send",
             {"session_id": session_id, "text_len": len(text)},
@@ -275,7 +298,12 @@ def terminal_send(
         if not out:
             return f"Input sent to session '{session_id}'. No immediate output."
 
-        return _trim_output(out)
+        prompt_kind = detect_interactive_prompt(out)
+        session.last_prompt = prompt_kind or ""
+        trimmed = _trim_output(out)
+        if prompt_kind:
+            return f"{trimmed}\n[PROMPT_DETECTED: {prompt_kind}]"
+        return trimmed
     except Exception as e:
         audit_log("terminal_send", {"session_id": session_id}, "error", str(e))
         return f"Error sending terminal input: {e}"
@@ -302,6 +330,8 @@ def terminal_read(session_id: str, max_chars: int = MAX_OUTPUT_CHARS, wait_secon
             # If we have output and no wait, or deadline passed, stop polling
             if chunks and wait_seconds <= 0:
                 break
+            if chunks and detect_interactive_prompt("".join(chunks)):
+                break
             if time.time() >= deadline:
                 break
             # If process exited, grab any last output and stop
@@ -319,9 +349,15 @@ def terminal_read(session_id: str, max_chars: int = MAX_OUTPUT_CHARS, wait_secon
         )
         out = "".join(chunks)
         if not out:
-            return f"No new output. Session '{session_id}' status={status}."
+            prompt_suffix = f" prompt={session.last_prompt}" if session.last_prompt else ""
+            return f"No new output. Session '{session_id}' status={status}{prompt_suffix}."
 
-        return f"[status={status}]\n" + _trim_output(out)
+        prompt_kind = detect_interactive_prompt(out)
+        session.last_prompt = prompt_kind or ""
+        trimmed = _trim_output(out)
+        if prompt_kind:
+            return f"[status={status}]\n{trimmed}\n[PROMPT_DETECTED: {prompt_kind}]"
+        return f"[status={status}]\n" + trimmed
     except Exception as e:
         audit_log("terminal_read", {"session_id": session_id}, "error", str(e))
         return f"Error reading terminal output: {e}"
@@ -341,9 +377,10 @@ def terminal_list() -> str:
         alive = sess.process.poll() is None
         status = "running" if alive else f"exited({sess.process.returncode})"
         age = int(time.time() - sess.created_at)
+        prompt_info = f"  prompt=[{sess.last_prompt}]" if sess.last_prompt and alive else ""
         lines.append(
             f"  • {sess.session_id}  status={status}  shell={sess.shell}  "
-            f"cwd={sess.cwd}  age={age}s  pid={sess.process.pid}"
+            f"cwd={sess.cwd}  age={age}s  pid={sess.process.pid}{prompt_info}"
         )
     return "\n".join(lines)
 
@@ -498,15 +535,62 @@ def run_bash(command: str) -> str:
 
 
 def run_bash_locally(command: str) -> str:
-    """Execute a command on the host system using the appropriate shell."""
+    """Execute a command on the host system using the appropriate shell with persistent CWD, env, and history."""
+    import shutil
+
+    t0 = time.monotonic()
+    active_cwd = SHELL_STATE.get_cwd()
+    baseline_env = SHELL_STATE.build_env()
+    state_dir: Path | None = None
     try:
-        shell = ["cmd", "/c"] if os.name == "nt" else ["bash", "-c"]
+        if os.name == "nt":
+            shell_cmd = ["cmd", "/c", command]
+            exec_env = baseline_env
+        else:
+            state_dir = Path(tempfile.mkdtemp(prefix="ciel_sh_"))
+            cwd_file = state_dir / "cwd"
+            env_file = state_dir / "env"
+            exec_env = dict(baseline_env)
+            exec_env["__CIEL_STATE_CWD"] = str(cwd_file)
+            exec_env["__CIEL_STATE_ENV"] = str(env_file)
+            wrapped = (
+                "__ciel_exit_hook() {\n"
+                "  local __rc=$?\n"
+                '  pwd > "$__CIEL_STATE_CWD" 2>/dev/null || true\n'
+                '  env -0 > "$__CIEL_STATE_ENV" 2>/dev/null || true\n'
+                "  return $__rc\n"
+                "}\n"
+                "trap __ciel_exit_hook EXIT\n"
+                "set -a\n"
+                f"{command}\n"
+            )
+            shell_cmd = ["bash", "-c", wrapped]
+
         result = subprocess.run(
-            shell + [command],
+            shell_cmd,
             capture_output=True,
             text=True,
+            cwd=active_cwd,
+            env=exec_env,
             timeout=LOCAL_TIMEOUT_SECONDS,
         )
+        if state_dir is not None:
+            SHELL_STATE.sync_from_state_files(
+                cwd_file=state_dir / "cwd",
+                env_file=state_dir / "env",
+                baseline_env=baseline_env,
+                baseline_cwd=active_cwd,
+            )
+
+        duration_ms = (time.monotonic() - t0) * 1000.0
+        SHELL_STATE.record_command(
+            command=command,
+            cwd=SHELL_STATE.get_cwd(),
+            exit_code=result.returncode,
+            duration_ms=duration_ms,
+            shell="bash",
+        )
+
         output = result.stdout
         if result.stderr:
             output += f"\n[STDERR]\n{result.stderr}"
@@ -514,18 +598,28 @@ def run_bash_locally(command: str) -> str:
         status = "success" if result.returncode == 0 else "error"
         audit_log(
             "run_bash_local",
-            {"command": command},
+            {"command": command, "cwd": SHELL_STATE.get_cwd()},
             status,
             f"Exit code: {result.returncode}",
         )
 
         output = _trim_output(output)
+        if result.returncode != 0:
+            return f"Error: Command exited with code {result.returncode}.\n{output}".rstrip()
         return (
             output
             if output
             else f"(Command executed with exit code {result.returncode}, no output)"
         )
     except subprocess.TimeoutExpired:
+        duration_ms = (time.monotonic() - t0) * 1000.0
+        SHELL_STATE.record_command(
+            command=command,
+            cwd=active_cwd,
+            exit_code=124,
+            duration_ms=duration_ms,
+            shell="bash",
+        )
         audit_log("run_bash_local", {"command": command}, "error", "Timeout")
         return (
             f"Error: Command timed out after {LOCAL_TIMEOUT_SECONDS} seconds. "
@@ -536,12 +630,16 @@ def run_bash_locally(command: str) -> str:
     except Exception as e:
         audit_log("run_bash_local", {"command": command}, "error", str(e))
         return f"{type(e).__name__}: {e}"
+    finally:
+        if state_dir is not None:
+            shutil.rmtree(state_dir, ignore_errors=True)
 
 
 def run_bash_in_docker(command: str, image: str) -> str:
     """Execute a bash command inside a Docker container mounting the CWD."""
+    t0 = time.monotonic()
     try:
-        cwd = os.getcwd()
+        cwd = SHELL_STATE.get_cwd()
         # docker run --rm -v CWD:/workspace -w /workspace IMAGE bash -c COMMAND
         docker_cmd = [
             "docker",
@@ -551,17 +649,24 @@ def run_bash_in_docker(command: str, image: str) -> str:
             f"{cwd}:/workspace",
             "-w",
             "/workspace",
-            image,
-            "bash",
-            "-c",
-            command,
         ]
+        for k, v in SHELL_STATE.env_overrides.items():
+            docker_cmd.extend(["-e", f"{k}={v}"])
+        docker_cmd.extend([image, "bash", "-c", command])
 
         result = subprocess.run(
             docker_cmd,
             capture_output=True,
             text=True,
             timeout=DOCKER_TIMEOUT_SECONDS,
+        )
+        duration_ms = (time.monotonic() - t0) * 1000.0
+        SHELL_STATE.record_command(
+            command=command,
+            cwd=cwd,
+            exit_code=result.returncode,
+            duration_ms=duration_ms,
+            shell="docker",
         )
 
         output = result.stdout
@@ -577,6 +682,8 @@ def run_bash_in_docker(command: str, image: str) -> str:
         )
 
         output = _trim_output(output)
+        if result.returncode != 0:
+            return f"Error: Docker command exited with code {result.returncode}.\n{output}".rstrip()
         return (
             output
             if output
@@ -603,4 +710,107 @@ def adjust_rate_limiting(rpm_limit: int) -> str:
     except Exception as e:
         audit_log("adjust_rate_limiting", {"rpm_limit": rpm_limit}, "error", str(e))
         return f"Error: {e}"
+
+
+_POWERSHELL_CWD: str | None = None
+_PWSH_CWD_SENTINEL = "__CIEL_PWSH_CWD__:"
+
+
+def _find_powershell_executable() -> str | None:
+    import shutil
+
+    return shutil.which("pwsh") or shutil.which("powershell")
+
+
+@register_tool()
+def powershell(command: str, timeout: int = 120, description: str = "") -> str:
+    """Execute a PowerShell command with persistent working directory tracking across calls."""
+    global _POWERSHELL_CWD
+
+    if not isinstance(command, str) or not command.strip():
+        return "Error: `command` must be a non-empty string."
+    if not isinstance(timeout, int) or timeout < 1:
+        return "Error: `timeout` must be a positive integer."
+    timeout = min(timeout, 600)
+
+    exe = _find_powershell_executable()
+    if not exe:
+        err = (
+            "Error: PowerShell ('pwsh' or 'powershell') is not installed on this system. "
+            "Install PowerShell Core ('pwsh') or use `run_bash`."
+        )
+        audit_log("powershell", {"command": command, "description": description}, "error", err)
+        return err
+
+    active_cwd = _POWERSHELL_CWD or os.getcwd()
+    if not os.path.isdir(active_cwd):
+        active_cwd = os.getcwd()
+
+    wrapped_script = (
+        f"Set-Location -LiteralPath {json.dumps(active_cwd)};\n"
+        f"{command}\n"
+        f"$__ciel_exit = if ($null -ne $LASTEXITCODE) {{ $LASTEXITCODE }} elseif ($?) {{ 0 }} else {{ 1 }};\n"
+        f"Write-Output ('{_PWSH_CWD_SENTINEL}' + (Get-Location).Path);\n"
+        f"exit $__ciel_exit"
+    ) if "json" in globals() else ""
+    if not wrapped_script:
+        import json as _json
+
+        wrapped_script = (
+            f"Set-Location -LiteralPath {_json.dumps(active_cwd)};\n"
+            f"{command}\n"
+            f"$__ciel_exit = if ($null -ne $LASTEXITCODE) {{ $LASTEXITCODE }} elseif ($?) {{ 0 }} else {{ 1 }};\n"
+            f"Write-Output ('{_PWSH_CWD_SENTINEL}' + (Get-Location).Path);\n"
+            f"exit $__ciel_exit"
+        )
+
+    try:
+        t0 = time.monotonic()
+        result = subprocess.run(
+            [exe, "-NoProfile", "-NonInteractive", "-Command", wrapped_script],
+            capture_output=True,
+            text=True,
+            cwd=active_cwd,
+            env=SHELL_STATE.build_env(),
+            timeout=timeout,
+        )
+        stdout_lines = []
+        for line in (result.stdout or "").splitlines():
+            if line.startswith(_PWSH_CWD_SENTINEL):
+                new_cwd = line[len(_PWSH_CWD_SENTINEL) :].strip()
+                if new_cwd and os.path.isdir(new_cwd):
+                    _POWERSHELL_CWD = new_cwd
+            else:
+                stdout_lines.append(line)
+
+        SHELL_STATE.record_command(
+            command=command,
+            cwd=_POWERSHELL_CWD or active_cwd,
+            exit_code=result.returncode,
+            duration_ms=(time.monotonic() - t0) * 1000.0,
+            shell="powershell",
+        )
+
+        output = "\n".join(stdout_lines)
+        if result.stderr:
+            output += f"\n[STDERR]\n{result.stderr}"
+
+        status = "success" if result.returncode == 0 else "error"
+        audit_log(
+            "powershell",
+            {"command": command, "description": description, "cwd": _POWERSHELL_CWD or active_cwd},
+            status,
+            f"Exit code: {result.returncode}",
+        )
+        output = _trim_output(output)
+        if result.returncode != 0:
+            return f"Error: PowerShell exited with code {result.returncode}.\n{output}".rstrip()
+        return output if output else f"(PowerShell executed with exit code {result.returncode}, no output)"
+    except subprocess.TimeoutExpired:
+        audit_log("powershell", {"command": command, "description": description}, "error", "Timeout")
+        return f"Error: PowerShell command timed out after {timeout} seconds."
+    except Exception as e:
+        audit_log("powershell", {"command": command, "description": description}, "error", str(e))
+        return f"Error in powershell: {e}"
+
 

@@ -33,12 +33,12 @@ def extract_text_from_file(file_path: Path, max_chars: int = MAX_READ_CHARS) -> 
         if suffix == ".pdf":
             # Native support for PDF via PyMuPDF (fitz)
             import fitz
-            doc = fitz.open(file_path)
             pages_text = []
-            for i, page in enumerate(doc, 1):
-                page_text = page.get_text()
-                if page_text.strip():
-                    pages_text.append(f"--- Page {i} ---\n{page_text}")
+            with fitz.open(file_path) as doc:
+                for i, page in enumerate(doc, 1):
+                    page_text = page.get_text()
+                    if page_text.strip():
+                        pages_text.append(f"--- Page {i} ---\n{page_text}")
             content = "\n\n".join(pages_text)
 
         elif suffix == ".docx":
@@ -86,6 +86,7 @@ def extract_text_from_file(file_path: Path, max_chars: int = MAX_READ_CHARS) -> 
                         sheet_lines.append(row_str)
                 sheets_text.append("\n".join(sheet_lines))
             content = "\n\n".join(sheets_text)
+            wb.close()
 
         elif suffix in (".md", ".txt", ".json", ".xml", ".yaml", ".yml", ".py", ".js", ".ts", ".html", ".css", ".csv"):
             # Plain text files

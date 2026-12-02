@@ -48,6 +48,8 @@ class GUIWindow:
     bounds: BoundingBox
     is_active: bool
     app_name: Optional[str] = None
+    workspace: Optional[str] = None
+    on_active_workspace: bool = True
 
 @dataclass
 class UIElement:

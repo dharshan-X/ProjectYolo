@@ -243,10 +243,10 @@ def test_gui_action_type_in_place_verification(monkeypatch):
 
     result = json.loads(gui_action("Search Input", "type", {"text": "ProjectYolo"}, _config()))
 
-    assert result["status"] == "success"
-    assert result["data"]["action"] == "type"
-    assert "Search Input" in result["data"]["target"]
-    assert "successfully typed" in result["data"]["verification"]
+    assert result["status"] == "error"
+    assert result["reason"] == "verification_failed"
+    assert result["context"]["action_sent"] is True
+    assert "unverified" in result["message"]
     type_mock.assert_called_once_with("ProjectYolo")
 
 
@@ -263,8 +263,9 @@ def test_gui_action_double_click(monkeypatch):
 
     result = json.loads(gui_action("My File.txt", "double_click", {}, _config()))
 
-    assert result["status"] == "success"
-    assert result["data"]["action"] == "double_click"
+    assert result["status"] == "error"
+    assert result["reason"] == "verification_failed"
+    assert result["context"]["action_sent"] is True
     click_mock.assert_called_once_with(130, 130, button="left", clicks=2)
 
 
@@ -280,8 +281,9 @@ def test_gui_action_press_key(monkeypatch):
     # Key via query or action_args
     result = json.loads(gui_action("Return", "press_key", {}, _config()))
 
-    assert result["status"] == "success"
-    assert result["data"]["action"] == "press_key"
+    assert result["status"] == "error"
+    assert result["reason"] == "verification_failed"
+    assert result["context"]["action_sent"] is True
     key_mock.assert_called_once_with("Return")
 
 
@@ -298,9 +300,10 @@ def test_gui_action_drag(monkeypatch):
 
     result = json.loads(gui_action("Slider Handle", "drag", {"to_x": 250, "to_y": 100}, _config()))
 
-    assert result["status"] == "success"
-    assert result["data"]["action"] == "drag"
-    drag_mock.assert_called_once_with(60, 110, 250, 100, duration=0.5, button="left")
+    assert result["status"] == "error"
+    assert result["reason"] == "verification_failed"
+    assert result["context"]["action_sent"] is True
+    drag_mock.assert_called_once_with(60, 110, 250, 100, duration=0.5)
 
 
 def test_gui_action_in_place_click_verification(monkeypatch):
@@ -315,8 +318,9 @@ def test_gui_action_in_place_click_verification(monkeypatch):
 
     result = json.loads(gui_action("Toggle Option", "click", {}, _config()))
 
-    assert result["status"] == "success"
-    assert "successfully executed on checkbox 'Toggle Option'" in result["data"]["verification"]
+    assert result["status"] == "error"
+    assert result["reason"] == "verification_failed"
+    assert "unverified" in result["message"]
 
 
 def test_spatial_grounding_word_boundaries():
@@ -344,4 +348,275 @@ def test_get_display_layout_fallbacks(monkeypatch):
     assert layout.virtual_width >= 800
     assert layout.virtual_height >= 600
     assert len(layout.monitors) >= 1
+
+
+def test_grounding_role_stripping_and_word_boundaries():
+    from tools.gui.grounding import compute_text_score, ground_element
+
+    # "Save button" should match "Save" with high confidence (role stripping)
+    assert compute_text_score("Save button", "Save") >= 0.90
+    # Short substring "ok" must NOT falsely match "token" at 0.9
+    assert compute_text_score("ok", "token") < 0.70
+
+    # Unique exact match ("Save") should win over partial match ("Save As") without failing as ambiguous
+    save_el = _element("Save", x=50, y=50, w=80, h=30, type_="push button")
+    save_as_el = _element("Save As", x=150, y=50, w=80, h=30, type_="push button")
+    res = ground_element("Save", [save_el, save_as_el], _config(), active_window=_window())
+    assert res.status == "success"
+    assert res.target.text == "Save"
+
+
+def test_grounding_deprioritizes_self_chat_window():
+    from tools.gui.grounding import ground_element
+
+    self_el = UIElement(
+        id="self-1",
+        text="File",
+        type="button",
+        bounds=BoundingBox(x=900, y=200, width=80, height=30),
+        source="atspi",
+        properties={"app": "yolo-desktop"},
+    )
+    target_el = UIElement(
+        id="app-1",
+        text="File",
+        type="button",
+        bounds=BoundingBox(x=50, y=30, width=80, height=30),
+        source="atspi",
+        properties={"app": "org.gnome.Nautilus"},
+    )
+    target_win = GUIWindow(
+        id="0x2",
+        title="Files",
+        bounds=BoundingBox(x=0, y=0, width=800, height=600),
+        is_active=False,
+        app_name="org.gnome.Nautilus",
+    )
+    res = ground_element("File", [self_el, target_el], _config(), active_window=target_win)
+    assert res.status == "success"
+    assert res.target.id == "app-1"
+
+
+def test_verify_transition_screenshot_pixel_diff(tmp_path):
+    from PIL import Image
+    from tools.gui.verification import verify_transition
+
+    img1_path = tmp_path / "before.png"
+    img2_path = tmp_path / "after.png"
+    Image.new("RGB", (100, 100), color=(20, 20, 20)).save(img1_path)
+    Image.new("RGB", (100, 100), color=(220, 220, 220)).save(img2_path)
+
+    s_before = _state([_element("Run")], active_window=_window("Term"), state_id="s1")
+    s_after = _state([_element("Run")], active_window=_window("Term"), state_id="s2")
+    s_before.screenshot_path = str(img1_path)
+    s_after.screenshot_path = str(img2_path)
+
+    changed, msg = verify_transition(s_before, s_after)
+    assert changed is True
+    assert "visual content changed" in msg
+
+
+def test_gui_focus_window_and_window_scoped_find(monkeypatch):
+    from tools.gui.actions import gui_focus_window, gui_find
+
+    win_ciel = GUIWindow(
+        id="0x1",
+        title="Ciel",
+        bounds=BoundingBox(700, 0, 666, 768),
+        is_active=True,
+        app_name="yolo-desktop",
+        workspace="1",
+        on_active_workspace=True,
+    )
+    win_editor = GUIWindow(
+        id="0x2",
+        title="Code Editor",
+        bounds=BoundingBox(0, 0, 700, 768),
+        is_active=False,
+        app_name="code",
+        workspace="2",
+        on_active_workspace=False,
+    )
+    el_ciel = UIElement(
+        id="c1",
+        text="Run",
+        type="button",
+        bounds=BoundingBox(800, 100, 80, 30),
+        source="atspi",
+        properties={"app": "yolo-desktop"},
+    )
+    el_editor = UIElement(
+        id="e1",
+        text="Run",
+        type="button",
+        bounds=BoundingBox(100, 100, 80, 30),
+        source="atspi",
+        properties={"app": "code"},
+    )
+    mock_state = GUIState(
+        state_id="st-focus",
+        timestamp=0.0,
+        screenshot_path=None,
+        annotated_path=None,
+        windows=[win_ciel, win_editor],
+        active_window=win_ciel,
+        elements=[el_ciel, el_editor],
+        layout=DisplayLayout(monitors=[], virtual_width=1366, virtual_height=768),
+    )
+
+    monkeypatch.setattr("tools.gui.actions.focus_window", lambda q: q == "code")
+    monkeypatch.setattr("tools.gui.actions.wait_for_stability", lambda cfg: None)
+    monkeypatch.setattr("tools.gui.actions.capture_state", lambda cfg: mock_state)
+
+    focus_res = json.loads(gui_focus_window("code", _config()))
+    assert focus_res["status"] == "success"
+    assert focus_res["data"]["focused_query"] == "code"
+
+    find_res = json.loads(gui_find("Run", _config(), window="code"))
+    assert find_res["status"] == "success"
+    assert find_res["data"]["target"]["app"] == "code"
+    assert find_res["data"]["target"]["bounds"] == [100, 100, 80, 30]
+
+
+def test_grounding_by_element_id_and_snapshot_shift(monkeypatch):
+    from tools.gui.actions import gui_observe, gui_action
+    from tools.gui.grounding import ground_element
+
+    el_close_dialog = UIElement(
+        id="atspi-23",
+        text="Close",
+        type="push button",
+        bounds=BoundingBox(362, 95, 34, 34),
+        source="atspi",
+        properties={"app": "Console"},
+    )
+    el_close_window = UIElement(
+        id="atspi-27",
+        text="Close",
+        type="push button",
+        bounds=BoundingBox(651, 51, 24, 24),
+        source="atspi",
+        properties={"app": "Console"},
+    )
+
+    # Direct ID lookup disambiguates duplicate "Close" buttons with confidence 1.0
+    res_direct = ground_element("atspi-23", [el_close_dialog, el_close_window], _config())
+    assert res_direct.status == "success"
+    assert res_direct.target.id == "atspi-23"
+    assert res_direct.confidence == 1.0
+
+    res_prefixed = ground_element("id:atspi-27", [el_close_dialog, el_close_window], _config())
+    assert res_prefixed.status == "success"
+    assert res_prefixed.target.id == "atspi-27"
+
+    # Snapshot stability across gui_observe -> gui_action when sequential AT-SPI IDs shift by 1
+    win = _window("Console", 0, 32, 700, 736)
+    win.app_name = "Console"
+    obs_state = _state([el_close_dialog, el_close_window], active_window=win, state_id="s-obs")
+
+    shifted_close = UIElement(
+        id="atspi-22",
+        text="Close",
+        type="push button",
+        bounds=BoundingBox(362, 95, 34, 34),
+        source="atspi",
+        properties={"app": "Console"},
+    )
+    shifted_other = UIElement(
+        id="atspi-23",
+        text="Control how alerts are indicated",
+        type="list item",
+        bounds=BoundingBox(67, 456, 333, 52),
+        source="atspi",
+        properties={"app": "Console"},
+    )
+    before_state = _state([shifted_close, shifted_other], active_window=win, state_id="s-before")
+    after_state = _state([shifted_other], active_window=win, state_id="s-after")
+
+    monkeypatch.setattr(
+        "tools.gui.actions.capture_state",
+        mock.Mock(side_effect=[obs_state, before_state, after_state]),
+    )
+    monkeypatch.setattr("tools.gui.actions.wait_for_stability", lambda cfg: None)
+    clicked = []
+    monkeypatch.setattr("tools.gui.actions.emit_click", lambda x, y, **kw: clicked.append((x, y)))
+
+    obs_json = json.loads(gui_observe(_config()))
+    assert obs_json["status"] == "success"
+
+    act_json = json.loads(gui_action("atspi-23", "click", {}, _config()))
+    assert act_json["status"] == "success"
+    assert act_json["data"]["target"] == "Close"
+    assert clicked == [(379, 112)]
+
+
+def test_occluded_inactive_window_filtered_out():
+    from tools.gui.actions import _filter_elements_for_state
+
+    win_fg = GUIWindow(
+        id="atspi-win-1",
+        title="Console",
+        bounds=BoundingBox(0, 32, 1366, 736),
+        is_active=True,
+        app_name="Console",
+    )
+    win_bg = GUIWindow(
+        id="atspi-win-2",
+        title="Trash",
+        bounds=BoundingBox(0, 32, 1366, 736),
+        is_active=False,
+        app_name="org.gnome.Nautilus",
+    )
+    el_fg = UIElement(
+        id="atspi-1",
+        text="New Tab",
+        type="push button",
+        bounds=BoundingBox(600, 45, 24, 24),
+        source="atspi",
+        properties={"app": "Console"},
+    )
+    el_bg = UIElement(
+        id="atspi-2",
+        text="Music",
+        type="list item",
+        bounds=BoundingBox(30, 385, 210, 36),
+        source="atspi",
+        properties={"app": "org.gnome.Nautilus"},
+    )
+    state = GUIState(
+        state_id="s-occ",
+        timestamp=0.0,
+        screenshot_path=None,
+        annotated_path=None,
+        windows=[win_fg, win_bg],
+        active_window=win_fg,
+        elements=[el_fg, el_bg],
+        layout=DisplayLayout(monitors=[], virtual_width=1366, virtual_height=768),
+    )
+
+    filtered = _filter_elements_for_state(state, win_fg)
+    assert [e.id for e in filtered] == ["atspi-1"]
+
+
+def test_merge_elements_suppresses_ocr_substring_inside_atspi():
+    atspi_el = UIElement(
+        id="atspi-10",
+        text="Music",
+        type="list item",
+        bounds=BoundingBox(30, 385, 210, 36),
+        source="atspi",
+        properties={"app": "org.gnome.Nautilus"},
+    )
+    ocr_dup = UIElement(
+        id="ocr-5",
+        text="43 Music",
+        type="text",
+        bounds=BoundingBox(40, 390, 90, 20),
+        source="ocr",
+    )
+    merged = perception.merge_elements([atspi_el], [ocr_dup])
+    assert len(merged) == 1
+    assert merged[0].id == "atspi-10"
+
+
 

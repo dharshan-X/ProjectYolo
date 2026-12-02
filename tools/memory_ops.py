@@ -92,7 +92,13 @@ def memory_add(user_id: int, fact: str) -> str:
     """Manually add a specific fact using shared instance."""
     try:
         memory = get_memory()
-        memory.add(fact, user_id=user_id)
+        if not fact.strip():
+            return "Error: Cannot remember an empty fact."
+        if isinstance(memory, TieredMemoryEngine):
+            # An explicit save must not be silently dropped as low-value noise.
+            memory.add(fact, user_id=user_id, importance=6.0)
+        else:
+            memory.add(fact, user_id=user_id)
         audit_log("memory_add", {"user_id": user_id, "fact": fact}, "success")
         return f"Fact successfully remembered: `{fact}`"
     except Exception as e:
@@ -101,12 +107,20 @@ def memory_add(user_id: int, fact: str) -> str:
 
 
 @register_tool()
-def memory_delete(memory_id: str) -> str:
+def memory_delete(memory_id: str, user_id: int) -> str:
     """Delete a single memory by its unique ID."""
     try:
         memory = get_memory()
-        # Use positional arg for cross-engine compatibility
-        memory.delete(memory_id)
+        if isinstance(memory, TieredMemoryEngine):
+            if not memory.delete(memory_id, user_id=user_id):
+                return f"Error: Memory `{memory_id}` was not found in your profile."
+        else:
+            memories = memory.get_all(filters={"user_id": str(user_id)})
+            if isinstance(memories, dict):
+                memories = memories.get("results", [])
+            if not any(isinstance(item, dict) and item.get("id") == memory_id for item in memories):
+                return f"Error: Memory `{memory_id}` was not found in your profile."
+            memory.delete(memory_id)
         audit_log("memory_delete", {"memory_id": memory_id}, "success")
         return f"Memory `{memory_id}` has been deleted."
     except Exception as e:

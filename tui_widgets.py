@@ -1,37 +1,249 @@
+import asyncio
+import inspect
 import os
+from typing import Optional
+from rich.text import Text
+from textual import events
+from textual.binding import Binding
 from textual.app import ComposeResult
 from textual.containers import Vertical, ScrollableContainer, Horizontal
 from textual.widgets import Static, Markdown, Input, LoadingIndicator, Button, Label
 from tools.base import format_log_line
+from tui_commands import Command
+
+
+class WelcomeCard(Static):
+    """A terminal-cell welcome card with a light, dashed orange frame."""
+
+    ACCENT = "#d58a68"
+    MUTED = "#92928b"
+    FOREGROUND = "#e5e5df"
+    BORDER = "#b17b60"
+    PIXELS = (
+        "  #      #    ",
+        " ###    ###  #",
+        " ##########  #",
+        "  # #  # #   #",
+        "   ######   # ",
+        "    ####  ##  ",
+    )
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.display_name = ""
+        self.version = ""
+        self.model = ""
+        self.mode = "YOLO mode"
+        self.directory = ""
+        self.activities: list[tuple[str, str]] = []
+
+    def on_resize(self, event: events.Resize) -> None:
+        self.styles.height = 14 if event.size.width >= 62 else 19
+        self.refresh()
+
+    @staticmethod
+    def _fit(value: str | Text, width: int, center: bool = False) -> Text:
+        text = value.copy() if isinstance(value, Text) else Text(value)
+        text.truncate(max(0, width), overflow="ellipsis")
+        if center:
+            text.align("center", max(0, width))
+        else:
+            text.pad_right(max(0, width - text.cell_len))
+        return text
+
+    def _mascot(self) -> list[Text]:
+        rows = []
+        for top, bottom in zip(self.PIXELS[::2], self.PIXELS[1::2]):
+            row = "".join(
+                "█" if a == b == "#" else "▀" if a == "#" else "▄" if b == "#" else " "
+                for a, b in zip(top, bottom)
+            )
+            rows.append(Text(row, style="#e8a4b8"))
+        return rows
+
+    def _identity_rows(self, width: int) -> list[Text]:
+        rows = [Text("") for _ in range(12)]
+        rows[2] = Text(f"Welcome back {self.display_name}!", style=self.FOREGROUND)
+        rows[5:8] = self._mascot()
+        model = Text(self.model.rsplit("/", 1)[-1], style=self.MUTED)
+        model.truncate(max(1, width - len(self.mode) - 5), overflow="ellipsis")
+        model.append(f" · {self.mode}")
+        rows[10] = model
+        path = self.directory
+        if len(path) > width - 2:
+            path = "…" + path[-max(1, width - 3):]
+        rows[11] = Text(path, style=self.MUTED)
+        return [self._fit(row, width, center=True) for row in rows]
+
+    def _detail_rows(self, width: int) -> list[Text]:
+        rows = [Text("") for _ in range(12)]
+        rows[0] = Text("Recent activity", style=self.ACCENT)
+        if self.activities:
+            for index, (when, description) in enumerate(self.activities[:4], start=1):
+                row = Text(f"{when:<8} ", style=self.MUTED)
+                row.append(" ".join(description.split()), style=self.FOREGROUND)
+                rows[index] = row
+        else:
+            rows[1] = Text("No recent activity yet", style=self.MUTED)
+            rows[2] = Text("Your next idea starts here.", style=self.MUTED)
+        rows[5] = Text("… /resume for more", style=self.MUTED)
+        rows[7] = Text("What's new", style=self.ACCENT)
+        rows[8] = Text("/agents to manage subagents", style=self.FOREGROUND)
+        rows[9] = Text("/workers to inspect active tasks", style=self.FOREGROUND)
+        rows[10] = Text("ctrl+b to toggle the work panel", style=self.FOREGROUND)
+        rows[11] = Text("… /help for more", style=self.MUTED)
+        return [self._fit(row, max(0, width - 2)) for row in rows]
+
+    def render(self) -> Text:
+        width = max(20, self.size.width)
+        title = Text(" Ciel Code ", style=self.ACCENT)
+        title.append(f"v{self.version} " if self.version else "", style=self.MUTED)
+        title.truncate(width - 6)
+        top = Text("╭╌╌╌╌", style=self.BORDER)
+        top.append_text(title)
+        top.append("╌" * max(0, width - top.cell_len - 1) + "╮", style=self.BORDER)
+        lines = [top]
+        if width >= 62:
+            left_width = int((width - 3) * 0.47)
+            right_width = width - left_width - 3
+            identity = self._identity_rows(left_width)
+            details = self._detail_rows(right_width)
+            for index in range(12):
+                line = Text("╎", style=self.BORDER)
+                line.append_text(identity[index])
+                if index == 6:
+                    line.append("├" + "╌" * right_width + "┤", style=self.BORDER)
+                else:
+                    line.append("╎ ", style=self.BORDER)
+                    line.append_text(details[index])
+                    line.append(" ╎", style=self.BORDER)
+                lines.append(line)
+        else:
+            # Preserve legibility on narrow terminals instead of squeezing
+            # both columns into unreadable fragments.
+            identity = self._identity_rows(width - 2)
+            for index in (2, 5, 6, 7, 10, 11):
+                line = Text("╎", style=self.BORDER)
+                line.append_text(identity[index])
+                line.append("╎", style=self.BORDER)
+                lines.append(line)
+            lines.append(Text("├" + "╌" * (width - 2) + "┤", style=self.BORDER))
+            details = self._detail_rows(width - 2)
+            for index in (0, 1, 2, 5, 6, 7, 8, 9, 10, 11):
+                detail = details[index]
+                if index == 6:
+                    lines.append(Text("├" + "╌" * (width - 2) + "┤", style=self.BORDER))
+                else:
+                    line = Text("╎ ", style=self.BORDER)
+                    line.append_text(detail)
+                    line.append(" ╎", style=self.BORDER)
+                    lines.append(line)
+        lines.append(Text("╰" + "╌" * (width - 2) + "╯", style=self.BORDER))
+        return Text("\n").join(lines)
+
 
 class ChatMessage(Static):
     """A single chat message widget."""
-    def __init__(self, role: str, content: str, **kwargs):
+    def __init__(self, role: str, content: str, streaming: bool = False, **kwargs):
         super().__init__(**kwargs)
         self.role = role
         self._content = content
+        self._streaming = streaming
+        self._rendered_text: Optional[str] = None
+        self._update_lock = asyncio.Lock()
 
     def compose(self) -> ComposeResult:
         role_class = f"role-{self.role.lower()}"
-        yield Static(self.role.upper(), classes=f"message-role {role_class}")
-        yield Markdown(self._content, classes=f"message-content {role_class}")
+        if self.role in {"tool", "thinking", "worker"}:
+            text = self._content + (" ▋" if self._streaming else "")
+            self._rendered_text = text
+            yield Static(text, classes=f"message-content {role_class}", markup=True)
+        elif self.role == "user":
+            text = f"[bold #e5e5df]›[/bold #e5e5df] {self._content}"
+            self._rendered_text = text
+            yield Static(text, classes=f"message-content {role_class}", markup=True)
+        else:
+            text = self._content + (" ▋" if self._streaming else "")
+            self._rendered_text = text
+            yield Markdown(text, classes=f"message-content {role_class}")
+
+    async def update_text(self, content: str, streaming: bool = False):
+        self._content = content
+        self._streaming = streaming
+        # Serialize Markdown updates so overlapping calls cannot query/remove
+        # MarkdownBlock nodes concurrently before Textual's internal lock runs.
+        async with self._update_lock:
+            text = self._content + (" ▋" if self._streaming else "")
+            if text == self._rendered_text:
+                return
+            try:
+                md = self.query_one(Markdown)
+                self._rendered_text = text
+                task = md.update(text)
+                if inspect.isawaitable(task):
+                    await task
+                return
+            except Exception:
+                pass
+            try:
+                stat = self.query_one(".message-content", Static)
+                self._rendered_text = text
+                stat.update(text)
+            except Exception:
+                pass
+
+class AsciiLoader(Static):
+    """A clean terminal-native ASCII loader showing the gist of agent activity."""
+
+    FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+
+    def __init__(self, message: str = "Thinking...", **kwargs):
+        super().__init__(**kwargs)
+        self.message = message
+        self.frame_idx = 0
+        self._timer = None
+
+    def on_mount(self) -> None:
+        self._timer = self.set_interval(0.08, self._advance)
+        self.update_display()
+
+    def on_unmount(self) -> None:
+        if self._timer:
+            self._timer.stop()
+            self._timer = None
+
+    def _advance(self) -> None:
+        self.frame_idx = (self.frame_idx + 1) % len(self.FRAMES)
+        self.update_display()
+
+    def set_message(self, message: str) -> None:
+        self.message = message
+        self.update_display()
+
+    def update_display(self) -> None:
+        spinner = self.FRAMES[self.frame_idx]
+        self.update(f"[bold #d58a68]{spinner}[/bold #d58a68] [#92928b]{self.message}[/#92928b]")
+
 
 class ChatWidget(Vertical):
     """A widget to display a list of chat messages."""
     
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self.last_assistant_msg = None
-        self.loading_indicator = None
+        self.last_assistant_msg: Optional[ChatMessage] = None
+        self.last_thinking_msg: Optional[ChatMessage] = None
+        self.loading_indicator: Optional[AsciiLoader] = None
 
     def compose(self) -> ComposeResult:
         with ScrollableContainer(id="message-list"):
             yield Vertical(id="message-container")
 
-    def show_loading(self):
-        if not self.loading_indicator:
+    def show_loading(self, message: str = "Thinking..."):
+        if self.loading_indicator:
+            self.loading_indicator.set_message(message)
+        else:
             container = self.query_one("#message-container", Vertical)
-            self.loading_indicator = LoadingIndicator()
+            self.loading_indicator = AsciiLoader(message=message)
             container.mount(self.loading_indicator)
             self.loading_indicator.scroll_visible()
 
@@ -40,42 +252,111 @@ class ChatWidget(Vertical):
             self.loading_indicator.remove()
             self.loading_indicator = None
 
-    def append_message(self, role: str, content: str):
+    def append_message(self, role: str, content: str, streaming: bool = False) -> ChatMessage:
         self.hide_loading()
         container = self.query_one("#message-container", Vertical)
-        new_msg = ChatMessage(role=role, content=content)
+        new_msg = ChatMessage(role=role, content=content, streaming=streaming)
         container.mount(new_msg)
         new_msg.scroll_visible()
         if role == "assistant":
             self.last_assistant_msg = new_msg
+        elif role == "thinking":
+            self.last_thinking_msg = new_msg
         else:
-            self.last_assistant_msg = None
+            if role != "tool":
+                self.last_assistant_msg = None
+        return new_msg
 
     async def update_live_message(self, content: str):
         self.hide_loading()
         if self.last_assistant_msg is not None:
-            # Markdown update might be awaitable in newer Textual versions
-            update_task = self.last_assistant_msg.query_one(Markdown).update(content)
-            import inspect
-            import asyncio
-            if inspect.isawaitable(update_task):
-                await update_task
+            await self.last_assistant_msg.update_text(content, streaming=True)
             self.last_assistant_msg.scroll_visible()
-            # Force UI to process events and render immediately
             await asyncio.sleep(0)
         else:
-            self.append_message("assistant", content)
-            import asyncio
+            self.append_message("assistant", content, streaming=True)
             await asyncio.sleep(0)
 
     def end_live_message(self):
         self.hide_loading()
-        self.last_assistant_msg = None
+        if self.last_assistant_msg is not None:
+            msg = self.last_assistant_msg
+            self.last_assistant_msg = None
+            asyncio.ensure_future(msg.update_text(msg._content, streaming=False))
+
+    async def update_live_thinking(self, content: str):
+        self.hide_loading()
+        if self.last_thinking_msg is not None:
+            await self.last_thinking_msg.update_text(content, streaming=True)
+            self.last_thinking_msg.scroll_visible()
+            await asyncio.sleep(0)
+        else:
+            self.append_message("thinking", content, streaming=True)
+            await asyncio.sleep(0)
+
+    def end_live_thinking(self):
+        if self.last_thinking_msg is not None:
+            msg = self.last_thinking_msg
+            self.last_thinking_msg = None
+            asyncio.ensure_future(msg.update_text(msg._content, streaming=False))
 
 class UserInput(Input):
 
     """A custom input widget for user prompts."""
-    pass
+    BINDINGS = [
+        Binding("up", "command_previous", show=False),
+        Binding("down", "command_next", show=False),
+        Binding("tab", "command_complete", show=False),
+        Binding("escape", "command_close", show=False),
+    ]
+
+    def check_action(self, action: str, parameters: tuple) -> bool | None:
+        if action.startswith("command_"):
+            return bool(getattr(self.app, "command_menu_visible", lambda: False)())
+        return True
+
+    def action_command_previous(self) -> None:
+        self.app.move_command_selection(-1)
+
+    def action_command_next(self) -> None:
+        self.app.move_command_selection(1)
+
+    def action_command_complete(self) -> None:
+        self.app.complete_command()
+
+    def action_command_close(self) -> None:
+        self.app.close_command_menu()
+
+    async def action_submit(self) -> None:
+        if self.app.command_menu_visible() and not self.app.complete_command(submit=True):
+            return
+        await super().action_submit()
+
+
+class CommandMenu(Static):
+    """A keyboard-operated slash menu that stays above the prompt."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.commands: list[Command] = []
+        self.selected = 0
+        self.display = False
+
+    def render(self) -> Text:
+        start = max(0, self.selected - 5)
+        lines = []
+        for index in range(start, min(start + 6, len(self.commands))):
+            command = self.commands[index]
+            selected = index == self.selected
+            line = Text("› " if selected else "  ")
+            line.append(f"{command.name:<12}", style="#d58a68")
+            line.append(command.description, style="#e5e5df" if selected else "#92928b")
+            line.truncate(max(1, self.size.width - 2), overflow="ellipsis")
+            if selected:
+                line.stylize("on #3b3128")
+            lines.append(line)
+        lines.append(Text("  ↑/↓ select · Tab complete · Enter run · Esc close", style="#92928b"))
+        return Text("\n").join(lines)
 
 class WorkWidget(Vertical):
     """A widget to display agent activity and system health."""

@@ -89,7 +89,7 @@ async def run_worker_loop(user_id: int, task_id: str, role: str, objective: str,
                     break
 
                 turns += 1
-                print(f"[{task_id}] Turn {turns}...")
+                logger.info("[%s] Turn %s", task_id, turns)
 
                 # Bug 7 fix: Retry transient errors instead of immediately failing
                 retries = 0
@@ -103,7 +103,7 @@ async def run_worker_loop(user_id: int, task_id: str, role: str, objective: str,
                         )
 
                         if "__WORKER_TERMINATE__" in result:
-                            print(f"[{task_id}] Worker task terminated normally.")
+                            logger.info("[%s] Worker task terminated normally", task_id)
                             return  # Bug 3 fix: Return immediately, no further processing
 
                         # If the agent didn't terminate, continue with a reminder

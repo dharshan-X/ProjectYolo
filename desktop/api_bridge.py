@@ -312,6 +312,7 @@ async def handle_chat(request: web.Request) -> web.Response:
             return web.json_response({"response": response})
         except yolo_agent.PendingConfirmationError as e:
             # Phase 2: Native HITL UI — Return needs_confirmation instead of auto-approving.
+            session_manager.save(user_id)
             return web.json_response({
                 "status": "needs_confirmation",
                 "action": e.action,
@@ -415,6 +416,7 @@ async def handle_chat_stream(request: web.Request) -> web.StreamResponse:
                     await stream_queue.put(("done", final))
                 except yolo_agent.PendingConfirmationError as e:
                     # Phase 2: Native HITL UI
+                    session_manager.save(user_id)
                     await stream_queue.put(("needs_confirmation", {
                         "action": e.action,
                         "tool_args": e.tool_args,
@@ -502,6 +504,15 @@ async def handle_confirm(request: web.Request) -> web.Response:
                 
             session_manager.save(user_id)
             return web.json_response({"response": response})
+        except yolo_agent.PendingConfirmationError as e:
+            session_manager.save(user_id)
+            return web.json_response({
+                "status": "needs_confirmation",
+                "action": e.action,
+                "tool_args": e.tool_args,
+                "tool_call_id": e.tool_call_id,
+                "user_id": user_id
+            })
         except Exception as exc:
             return web.json_response({"error": str(exc)}, status=500)
 
@@ -577,7 +588,7 @@ async def handle_command(request: web.Request) -> web.Response:
                     result = "**Think Mode Disabled.** Policy set to `force_off`."
                 elif args[0].lower() in {"auto", "smart", "default"}:
                     session.think_mode_policy = "auto"
-                    session.think_mode = False
+                    session.think_mode = True
                     result = "**Think Mode Auto** enabled."
                 else:
                     result = "Unknown option. Use `/think on`, `/think off`, or `/think auto`."
@@ -670,6 +681,7 @@ async def handle_health(request: web.Request) -> web.Response:
         "model": yolo_agent.router.config.model,
         "provider": yolo_agent.router.config.provider,
         "default_user_id": DEFAULT_USER_ID,
+        "cwd": os.getcwd(),
     })
 
 
@@ -915,6 +927,24 @@ async def handle_post_mcp_servers(request: web.Request) -> web.Response:
         return web.json_response({"error": str(exc)}, status=500)
 
 
+async def handle_get_todos(request: web.Request) -> web.Response:
+    """GET /todos — Get current structured task checklist"""
+    try:
+        from tools.todo_ops import get_todos
+        return web.json_response({"todos": get_todos()})
+    except Exception as exc:
+        return web.json_response({"error": str(exc)}, status=500)
+
+
+async def handle_get_questions(request: web.Request) -> web.Response:
+    """GET /questions — Get pending clarifying questions"""
+    try:
+        from tools.interaction_ops import get_pending_questions
+        return web.json_response({"questions": get_pending_questions()})
+    except Exception as exc:
+        return web.json_response({"error": str(exc)}, status=500)
+
+
 # ── App setup ──
 
 def create_app() -> web.Application:
@@ -931,6 +961,8 @@ def create_app() -> web.Application:
     app.router.add_post("/config/env", handle_update_env)
     app.router.add_get("/mcp/servers", handle_get_mcp_servers)
     app.router.add_post("/mcp/servers", handle_post_mcp_servers)
+    app.router.add_get("/todos", handle_get_todos)
+    app.router.add_get("/questions", handle_get_questions)
     app.router.add_get("/health", handle_health)
     app.router.add_get("/session", handle_session_info)
     app.router.add_get("/sessions", handle_get_sessions)

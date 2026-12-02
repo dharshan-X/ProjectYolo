@@ -30,8 +30,8 @@ async def test_mcp_server_lists_all_yolo_tools():
         assert isinstance(t, types.Tool)
         assert isinstance(t.name, str) and len(t.name) > 0
         assert isinstance(t.description, str)
-        assert isinstance(t.inputSchema, dict)
-        assert t.inputSchema.get("type") == "object"
+        assert isinstance(t.model_dump(by_alias=True)["inputSchema"], dict)
+        assert t.model_dump(by_alias=True)["inputSchema"].get("type") == "object"
 
 
 @pytest.mark.anyio
@@ -99,18 +99,19 @@ async def test_mcp_server_handles_tool_execution_error():
 async def test_mcp_server_end_to_end_client_handshake():
     """Verify full end-to-end stdio MCP client connection, tool enumeration, and tool execution."""
     import sys
+    import os
     from mcp.client.session import ClientSession
     from mcp.client.stdio import stdio_client, StdioServerParameters
 
     server_params = StdioServerParameters(
         command=sys.executable,
         args=["yolo_mcp_server.py"],
-        env=None,
+        env=dict(os.environ),
     )
     async with stdio_client(server_params) as (read, write):
         async with ClientSession(read, write) as session:
             init_res = await session.initialize()
-            assert init_res.serverInfo.name == "yolo"
+            assert init_res.model_dump(by_alias=True)["serverInfo"]["name"] == "yolo"
 
             tools_res = await session.list_tools()
             assert len(tools_res.tools) >= 100

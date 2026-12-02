@@ -2,6 +2,7 @@ import asyncio
 import importlib
 import os
 import unittest
+import tempfile
 from contextlib import contextmanager
 from unittest import mock
 
@@ -11,7 +12,7 @@ from session import Session
 @contextmanager
 def loaded_agent(**env_overrides):
     overrides = {
-        "YOLO_HOME": "/home/dharshan/ProjectYolo/.yolo_test_home",
+        "YOLO_HOME": os.path.join(tempfile.gettempdir(), "projectyolo-prompt-tests"),
         **env_overrides,
     }
     with mock.patch.dict(os.environ, overrides, clear=False):
@@ -60,7 +61,7 @@ class TestAgentPromptArchitecture(unittest.TestCase):
         ) as agent_module:
             prompt = agent_module.get_initial_messages()[0]["content"]
 
-        self.assertIn("You are Yolo, an elite autonomous system controller", prompt)
+        self.assertIn("You are Ciel (Manas: Ciel), an elite autonomous system controller", prompt)
 
     def test_identity_profile_injected_into_prompt(self):
         with loaded_agent(
@@ -70,8 +71,32 @@ class TestAgentPromptArchitecture(unittest.TestCase):
             prompt = agent_module.get_initial_messages()[0]["content"]
 
         self.assertIn("Dharshan's Master AI Identity Profile", prompt)
-        self.assertIn("YOLO (Cognitive Apex)", prompt)
+        self.assertIn("Manas: Ciel", prompt)
         self.assertNotIn("{{identity_profile}}", prompt)
+
+    def test_existing_session_refreshes_stale_system_prompt(self):
+        with loaded_agent(
+            YOLO_SYSTEM_PROMPT_VERSION="unified",
+            YOLO_SYSTEM_PROMPT_PROFILE="verbose",
+        ) as agent_module:
+            session = Session(
+                user_id=1,
+                message_history=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "# Yolo system instructions\n\nYou are Yolo, an autonomous system controller.\n\n"
+                            "[AUTO_BASIC_FACTS]\n- User name: Dharshan\n[/AUTO_BASIC_FACTS]"
+                        ),
+                    }
+                ],
+            )
+            agent_module._merge_memory_context_into_system_prompt(session, None)
+
+        updated = session.message_history[0]["content"]
+        self.assertIn("# Ciel system instructions", updated)
+        self.assertIn("Manas: Ciel", updated)
+        self.assertIn("- User name: Dharshan", updated)
 
     def test_merge_memory_context_stays_single_system_message(self):
         with loaded_agent(

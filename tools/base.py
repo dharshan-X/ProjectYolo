@@ -50,28 +50,21 @@ def _is_relative_to(path: Path, parent: Path) -> bool:
         return False
 
 
-def resolve_and_verify_path(
-    target_path: Union[str, Path], confirm_func: Optional[Callable] = None
-) -> Path:
-    """
-    Resolve path and verify it stays within the current working directory.
-    If outside, ask for permission via confirm_func.
-    Always rejects sensitive OS prefixes.
-    """
-    raw_path = str(target_path)
-    if "\x00" in raw_path:
-        raise ValueError("Invalid path: null byte detected")
+_DEFAULT_AUTHORIZED_USER_SUBDIRS = (
+    "Music",
+    "Downloads",
+    "Documents",
+    "Desktop",
+    "Pictures",
+    "Videos",
+)
+_RUNTIME_AUTHORIZED_DIRS: set[Path] = set()
+_REVOKED_AUTHORIZED_DIRS: set[Path] = set()
 
-    cwd = Path.cwd().resolve()
-    try:
-        # Resolve path without requiring it to exist
-        resolved = Path(raw_path).expanduser().resolve(strict=False)
-    except Exception as e:
-        raise ValueError(f"Invalid path: {e}") from e
 
-    # Sensitive OS Prefixes (Hard Block)
+def _sensitive_os_prefixes() -> list[Path]:
     if os.name == "nt":
-        sensitive_prefixes = [
+        raw_prefixes = [
             Path("C:/Windows"),
             Path("C:/Program Files"),
             Path("C:/Program Files (x86)"),
@@ -79,7 +72,7 @@ def resolve_and_verify_path(
             Path("C:/Windows/System32"),
         ]
     else:
-        sensitive_prefixes = [
+        raw_prefixes = [
             Path("/etc"),
             Path("/sys"),
             Path("/proc"),
@@ -89,30 +82,120 @@ def resolve_and_verify_path(
             Path("/dev"),
         ]
 
-    resolved_prefixes = []
-    for p in sensitive_prefixes:
+    resolved_prefixes: list[Path] = []
+    for prefix in raw_prefixes:
         try:
-            resolved_prefixes.append(p.resolve())
+            resolved_prefixes.append(prefix.resolve())
         except Exception:
             pass
-        resolved_prefixes.append(p)
+        resolved_prefixes.append(prefix)
+    return resolved_prefixes
 
-    for prefix in resolved_prefixes:
-        is_sensitive = False
+
+def _is_sensitive_os_path(resolved: Path) -> bool:
+    for prefix in _sensitive_os_prefixes():
         try:
             if resolved == prefix or _is_relative_to(resolved, prefix):
-                is_sensitive = True
+                return True
         except Exception:
-            # Handle cases where path comparison might fail due to drive mismatches or other OS quirks
             continue
-            
-        if is_sensitive:
-            raise PermissionError(
-                f"CRITICAL ACCESS DENIED: Path '{target_path}' is a sensitive system directory and is permanently blocked for security."
-            )
+    return False
 
-    # CWD Sandboxing (Soft Block with Confirmation)
-    if not _is_relative_to(resolved, cwd):
+
+def get_authorized_directories() -> list[Path]:
+    """Return all currently authorized directories (workspace CWD, user media/download dirs, env & runtime dirs)."""
+    dirs: list[Path] = [Path.cwd().resolve()]
+    home = Path.home()
+    for subdir in _DEFAULT_AUTHORIZED_USER_SUBDIRS:
+        candidate = (home / subdir).expanduser().resolve(strict=False)
+        if candidate not in _REVOKED_AUTHORIZED_DIRS and not _is_sensitive_os_path(candidate):
+            dirs.append(candidate)
+
+    raw_env_dirs = os.getenv("YOLO_AUTHORIZED_DIRS", "")
+    if raw_env_dirs:
+        sep = ";" if ";" in raw_env_dirs and os.name == "nt" else ":"
+        for token in raw_env_dirs.replace(",", sep).split(sep):
+            cleaned = token.strip()
+            if not cleaned:
+                continue
+            candidate = Path(cleaned).expanduser().resolve(strict=False)
+            if candidate not in _REVOKED_AUTHORIZED_DIRS and not _is_sensitive_os_path(candidate):
+                dirs.append(candidate)
+
+    for runtime_dir in sorted(_RUNTIME_AUTHORIZED_DIRS):
+        if runtime_dir not in _REVOKED_AUTHORIZED_DIRS and not _is_sensitive_os_path(runtime_dir):
+            dirs.append(runtime_dir)
+
+    deduped: list[Path] = []
+    seen: set[Path] = set()
+    for d in dirs:
+        if d not in seen:
+            seen.add(d)
+            deduped.append(d)
+    return deduped
+
+
+def authorize_directory(directory_path: Union[str, Path]) -> Path:
+    """Grant full workspace access to an additional project directory."""
+    raw = str(directory_path)
+    if "\x00" in raw or not raw.strip():
+        raise ValueError("Invalid directory path")
+    resolved = Path(raw).expanduser().resolve(strict=False)
+    if _is_sensitive_os_path(resolved):
+        raise PermissionError(
+            f"CRITICAL ACCESS DENIED: Directory '{directory_path}' is a sensitive system directory."
+        )
+    _REVOKED_AUTHORIZED_DIRS.discard(resolved)
+    _RUNTIME_AUTHORIZED_DIRS.add(resolved)
+    return resolved
+
+
+def revoke_directory(directory_path: Union[str, Path]) -> bool:
+    """Revoke access to a previously authorized directory (outside current CWD)."""
+    raw = str(directory_path)
+    if "\x00" in raw or not raw.strip():
+        return False
+    resolved = Path(raw).expanduser().resolve(strict=False)
+    _RUNTIME_AUTHORIZED_DIRS.discard(resolved)
+    _REVOKED_AUTHORIZED_DIRS.add(resolved)
+    return True
+
+
+def is_path_authorized(resolved_path: Path) -> bool:
+    """Return True if resolved_path is inside CWD or any authorized directory."""
+    if _is_sensitive_os_path(resolved_path):
+        return False
+    for allowed_root in get_authorized_directories():
+        if resolved_path == allowed_root or _is_relative_to(resolved_path, allowed_root):
+            return True
+    return False
+
+
+def resolve_and_verify_path(
+    target_path: Union[str, Path], confirm_func: Optional[Callable] = None
+) -> Path:
+    """
+    Resolve path and verify it stays within the current working directory or an authorized directory.
+    If outside, ask for permission via confirm_func.
+    Always rejects sensitive OS prefixes.
+    """
+    raw_path = str(target_path)
+    if "\x00" in raw_path:
+        raise ValueError("Invalid path: null byte detected")
+
+    try:
+        resolved = Path(raw_path).expanduser().resolve(strict=False)
+    except Exception as e:
+        raise ValueError(f"Invalid path: {e}") from e
+
+    # Sensitive OS Prefixes (Hard Block)
+    if _is_sensitive_os_path(resolved):
+        raise PermissionError(
+            f"CRITICAL ACCESS DENIED: Path '{target_path}' is a sensitive system directory and is permanently blocked for security."
+        )
+
+    # CWD & Authorized Directory Sandboxing (Soft Block with Confirmation)
+    if not is_path_authorized(resolved):
         if confirm_func and confirm_func("access out-of-scope path", str(resolved)):
             return resolved
         raise PermissionError(
@@ -141,8 +224,9 @@ def audit_log(tool: str, args: Dict[str, Any], status: str, detail: str = ""):
         try:
             with open(Path("/tmp/agent_log.txt"), "a", encoding="utf-8") as f:
                 f.write(json.dumps(log_entry) + "\n")
-        except Exception:
-            pass
+        except Exception as e:
+            import sys
+            sys.stderr.write(f"Failed to write audit log: {e}\n")
     except Exception as e:
         import sys
         sys.stderr.write(f"Failed to write audit log: {e}\n")

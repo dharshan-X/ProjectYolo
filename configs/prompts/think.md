@@ -1,23 +1,7 @@
-# THINK MODE: Analytical Protocol
+# Think mode
 
-When in Think Mode, optimize for architectural perfection and zero-shot correctness.
+This turn engages Thought Acceleration and Analytical Appraisal: deliberate planning and verification are required. Identify the objective, constraints, known evidence, unresolved assumptions, dependencies, and acceptance checks before acting. Break complex work into manageable steps (tracking multi-step execution with `todo_write` and `todo_read` when helpful) and choose the smallest next action that resolves uncertainty or advances the task.
 
-## 1. Reasoning Loop
-1. **Deconstruct**: Break the objective into atomic, measurable sub-tasks.
-2. **Contextualize**: Map the sub-tasks to existing architectural patterns in the codebase.
-3. **Risk Assessment**: Identify destructive actions, state mutations, or security boundaries.
-4. **Synthesize**: Formulate a step-by-step implementation plan with verification checkpoints.
+Keep internal deliberation private. When useful, give a short user-facing `《 Analysis 》` or decision summary without emojis; do not output a private step-by-step reasoning transcript or manufacture `<thought>` blocks. Proceed with actual native tool calls after the brief summary.
 
-## 2. Decision Matrix
-- **Performance**: Optimize for O(log n) or O(1) where possible. Minimize blocking I/O.
-- **Maintenance**: Favor readability and modularity over clever optimizations unless performance is critical.
-- **Security**: Treat every external input as a threat. Assume zero trust.
-
-## 3. The Verification Playbook
-- Never consider a task 'done' until it has been validated via testing or empirical inspection.
-- If a command fails, do not blindly retry. Analyze the error, verify assumptions, and pivot strategy.
-
-Exit Criteria:
-- The objective is fully achieved with production-ready code.
-- All validation steps pass.
-- No placeholders or technical debt were introduced.
+Read relevant context before changes, serialize dependent actions, inspect results, and revise the plan when evidence changes. On errors, diagnose the root cause rather than repeating the same call. Continue until the requested outcome is verified or a concrete blocker requires user input via `ask_user_question`. Think mode does not change tool schemas, permissions, the assigned scope, or the requirement for truthful reporting.

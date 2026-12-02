@@ -1,5 +1,7 @@
 import asyncio
 import shlex
+import json
+from tool_results import normalize_mcp_result, result_is_error
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -52,11 +54,11 @@ async def mcp_run_tool(server_command: str, tool_name: str, tool_args: dict) -> 
                     timeout=MCP_TOOL_CALL_TIMEOUT_SECONDS,
                 )
 
-                output = _normalize_mcp_result_content(result.content)
+                output = normalize_mcp_result(result, tool_name)
                 audit_log(
                     "mcp_run_tool",
                     {"server": server_command, "tool": tool_name},
-                    "success",
+                    "error" if result_is_error(output) else "success",
                 )
                 return output
 
@@ -93,7 +95,11 @@ async def mcp_list_tools(server_command: str) -> str:
                 await session.initialize()
                 tools = await session.list_tools()
 
-                tool_list = [f"• {t.name}: {t.description}" for t in tools.tools]
+                tool_list = [
+                    f"• {t.name}: {t.description}\nArguments schema: "
+                    + json.dumps(getattr(t, "inputSchema", None) or getattr(t, "input_schema", None) or {"type": "object", "properties": {}})
+                    for t in tools.tools
+                ]
                 audit_log("mcp_list_tools", {"server": server_command}, "success")
                 return f"Tools available on server `{server_command}`:\n" + "\n".join(
                     tool_list

@@ -39,8 +39,35 @@ def emit_scroll(clicks: int, x: int, y: int):
 def emit_drag(start_x: int, start_y: int, end_x: int, end_y: int, duration: float = 0.5, **kwargs):
     """Drag from start coordinates to end coordinates."""
     try:
-        get_platform_backend().emit_drag(start_x=start_x, start_y=start_y, end_x=end_x, end_y=end_y, duration=duration)
+        backend = get_platform_backend()
+        button = kwargs.get("button")
+        if button and button != "left":
+            try:
+                backend.emit_drag(
+                    start_x=start_x, start_y=start_y, end_x=end_x, end_y=end_y, duration=duration, button=button
+                )
+                return
+            except TypeError:
+                pass
+        backend.emit_drag(start_x=start_x, start_y=start_y, end_x=end_x, end_y=end_y, duration=duration)
     except Exception as e:
         raise RuntimeError(f"Backend emit_drag failed: {e}") from e
+
+
+def emit_move(x: int, y: int, duration: float = 0.0):
+    """Move cursor to (x, y) via active platform backend."""
+    try:
+        get_platform_backend().emit_move(x=x, y=y, duration=duration)
+    except Exception as e:
+        raise RuntimeError(f"Backend emit_move failed: {e}") from e
+
+
+def focus_window(query: str) -> bool:
+    """Bring the window matching query (title, app_name, or id) to the foreground."""
+    try:
+        return bool(get_platform_backend().focus_window(query))
+    except Exception as e:
+        raise RuntimeError(f"Backend focus_window failed: {e}") from e
+
 
 

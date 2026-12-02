@@ -46,3 +46,11 @@ class PlatformBackend(ABC):
     def emit_drag(self, start_x: int, start_y: int, end_x: int, end_y: int, duration: float = 0.5) -> None:
         """Drag mouse cursor from start to end coordinates."""
         pass
+
+    def emit_move(self, x: int, y: int, duration: float = 0.0) -> None:
+        """Move mouse cursor to (x, y) without clicking."""
+        self.emit_click(x, y, clicks=0)
+
+    def focus_window(self, window_query: str) -> bool:
+        """Bring a window matching title, app_name, or id into focus."""
+        return False
